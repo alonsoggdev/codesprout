@@ -404,10 +404,47 @@ pub fn parse_log(text: &str) -> Vec<Commit> {
         .collect()
 }
 
+/// How the history lists commits. Both keep every child before its parents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CommitOrder {
+    /// By commit date, newest first (`--date-order`): branches worked on at the same time interleave.
+    #[default]
+    Date,
+    /// By parent (`--topo-order`): the commits of a branch stay together, below the commit that merges them.
+    Topo,
+}
+
+impl CommitOrder {
+    pub const ALL: [CommitOrder; 2] = [CommitOrder::Date, CommitOrder::Topo];
+    pub fn label(self) -> &'static str {
+        match self {
+            CommitOrder::Date => "Por fecha",
+            CommitOrder::Topo => "Por parent",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            CommitOrder::Date => "Los commits más recientes primero, aunque se intercalen las ramas",
+            CommitOrder::Topo => "Cada commit justo después de sus hijos: los commits de una rama quedan juntos",
+        }
+    }
+    pub fn flag(self) -> &'static str {
+        match self {
+            CommitOrder::Date => "--date-order",
+            CommitOrder::Topo => "--topo-order",
+        }
+    }
+}
+
+/// `git log` in date order.
 pub fn log(repo: &Path, max: usize, all: bool) -> Result<Vec<Commit>> {
+    log_ordered(repo, max, all, CommitOrder::Date)
+}
+
+pub fn log_ordered(repo: &Path, max: usize, all: bool, order: CommitOrder) -> Result<Vec<Commit>> {
     let head = has_head(repo);
     let count = max.clamp(1, 1_000_000);
-    let mut args: Vec<String> = vec!["log".into(), "--date-order".into(), format!("--max-count={count}"), LOG_FORMAT.into()];
+    let mut args: Vec<String> = vec!["log".into(), order.flag().into(), format!("--max-count={count}"), LOG_FORMAT.into()];
     if all {
         let any = out(repo, &["for-each-ref", "--count=1", "--format=%(refname)", "refs/heads", "refs/remotes", "refs/tags"])?;
         if any.trim().is_empty() && !head {

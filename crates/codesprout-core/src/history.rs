@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::model::Commit;
-use crate::repo::{parse_log, LOG_FORMAT};
+use crate::repo::{parse_log, CommitOrder, LOG_FORMAT};
 use crate::runner::{git, out, out_opts, run, Opts};
 
 /// One commit in the history of a file, with the path the file had in that commit.
@@ -154,13 +154,13 @@ impl SearchMode {
     }
 }
 
-pub fn search(repo: &Path, query: &str, mode: SearchMode, all: bool, max: usize) -> Result<Vec<Commit>> {
+pub fn search(repo: &Path, query: &str, mode: SearchMode, all: bool, max: usize, order: CommitOrder) -> Result<Vec<Commit>> {
     let q = query.trim();
     if q.is_empty() {
         return Ok(vec![]);
     }
     let count = format!("--max-count={}", max.clamp(1, 100_000));
-    let mut args: Vec<String> = vec!["log".into(), "--date-order".into(), count, LOG_FORMAT.into()];
+    let mut args: Vec<String> = vec!["log".into(), order.flag().into(), count, LOG_FORMAT.into()];
     match mode {
         SearchMode::Message => args.extend(["-i".into(), format!("--grep={q}")]),
         SearchMode::Author => args.extend(["-i".into(), format!("--author={q}")]),

@@ -544,6 +544,7 @@ impl App {
     pub fn refresh_tab(&mut self, idx: usize, full: bool) {
         let max = self.store.settings.max_commits;
         let all = self.store.settings.all_branches;
+        let order = self.store.settings.commit_order;
         // one commit per row next to its text, so always chronological
         let mode = ColumnMode::Chronological;
         let Some(t) = self.tabs.get_mut(idx) else { return };
@@ -553,6 +554,8 @@ impl App {
             return;
         }
         t.refreshing = true;
+        // loaded in another order (the setting changed while this repository was not on screen)
+        let full = full || (t.loaded && t.loaded_order != Some(order));
         let path = t.path.clone();
         let key = t.key.clone();
         let old_sig = t.refs.as_ref().map(|r| r.sig.clone());
@@ -566,7 +569,7 @@ impl App {
                 let status = git::status(&path)?;
                 let refs = git::refs(&path)?;
                 let reload = full || !loaded || Some(&refs.sig) != old_sig.as_ref();
-                let commits = if reload { Arc::new(git::log(&path, max, all)?) } else { old_commits };
+                let commits = if reload { Arc::new(git::log_ordered(&path, max, all, order)?) } else { old_commits };
                 let wt = status.change_count() > 0;
                 let layout =
                     if reload || wt != had_worktree { Some(Arc::new(explorer::layout(&commits, &refs, wt, mode))) } else { None };
@@ -578,7 +581,15 @@ impl App {
                 };
                 Ok((status, refs, reload.then_some(commits), layout, flow, template, checks))
             },
-            move |app, r| app.apply_refresh(&key, r),
+            move |app, r| {
+                let reloaded = matches!(&r, Ok((_, _, Some(_), ..)));
+                app.apply_refresh(&key, r);
+                if reloaded {
+                    if let Some(t) = app.tab_by_key(&key) {
+                        t.loaded_order = Some(order);
+                    }
+                }
+            },
         );
     }
 
