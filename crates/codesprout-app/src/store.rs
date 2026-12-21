@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use codesprout_core::credentials::Account;
+use codesprout_core::repo::CommitOrder;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -49,6 +50,8 @@ pub struct Settings {
     pub max_commits: usize,
     pub auto_fetch_min: u32,
     pub all_branches: bool,
+    /// Order of the commits in the history: by date or by parent.
+    pub commit_order: CommitOrder,
     pub pull_rebase: bool,
     /// Last choice in the fetch dialog: delete local branches whose remote branch is gone.
     pub fetch_delete_gone: bool,
@@ -76,6 +79,7 @@ impl Default for Settings {
             max_commits: 5000,
             auto_fetch_min: 0,
             all_branches: true,
+            commit_order: CommitOrder::Date,
             pull_rebase: false,
             fetch_delete_gone: false,
             clone_dir: String::new(),

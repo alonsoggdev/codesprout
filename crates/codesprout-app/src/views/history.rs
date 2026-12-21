@@ -1,6 +1,7 @@
 //! History view: branch explorer (or list), search, and the commit detail panel.
 
 use codesprout_core::history::SearchMode;
+use codesprout_core::repo::CommitOrder;
 use codesprout_core::{Commit, FileChange, RemoteBranch};
 use eframe::egui::{self, vec2, Align, Layout, RichText};
 
@@ -79,8 +80,8 @@ fn header(ui: &mut egui::Ui, app: &mut App, idx: usize, defer: &mut Defer) {
             if enter || ui.add_enabled(!t.search.query.trim().is_empty(), egui::Button::new("Buscar")).clicked() {
                 defer.push(Box::new(|a| a.run_search()));
             }
-            // the controls on the right need about 300 px
-            narrow = ui.available_width() < 300.0;
+            // the controls on the right need about 420 px
+            narrow = ui.available_width() < 420.0;
             if !narrow {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| view_controls(ui, s, t, defer));
             }
@@ -94,7 +95,7 @@ fn header(ui: &mut egui::Ui, app: &mut App, idx: usize, defer: &mut Defer) {
     });
 }
 
-/// Lane spacing, "all branches" and "go to HEAD" (laid out right to left).
+/// Lane spacing, "all branches", commit order and "go to HEAD" (laid out right to left).
 fn view_controls(ui: &mut egui::Ui, s: &mut crate::store::Settings, t: &mut crate::repo_state::RepoTab, defer: &mut Defer) {
     if icons::button(ui, Icon::Target, "Ir a HEAD").clicked() {
         if let Some(h) = t.refs.as_ref().and_then(|r| r.head.clone()) {
@@ -114,6 +115,29 @@ fn view_controls(ui: &mut egui::Ui, s: &mut crate::store::Settings, t: &mut crat
         defer.push(Box::new(|a| {
             a.persist();
             a.refresh(true);
+        }));
+    }
+    let mut order = s.commit_order;
+    egui::ComboBox::from_id_salt("commit-order")
+        .selected_text(order.label())
+        .width(110.0)
+        .show_ui(ui, |ui| {
+            for o in CommitOrder::ALL {
+                ui.selectable_value(&mut order, o, o.label()).on_hover_text(o.hint());
+            }
+        })
+        .response
+        .on_hover_text("Orden de los commits");
+    if order != s.commit_order {
+        s.commit_order = order;
+        let searching = t.search.results.is_some();
+        defer.push(Box::new(move |a| {
+            a.persist();
+            // every pane of a split screen shows the new order
+            a.refresh_visible(true);
+            if searching {
+                a.run_search();
+            }
         }));
     }
 }

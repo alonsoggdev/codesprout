@@ -11,6 +11,7 @@ use codesprout_core::extras::{LfsInfo, Submodule, Worktree};
 use codesprout_core::flow::FlowConfig;
 use codesprout_core::history::{Blame, FileRevision, ReflogEntry, SearchMode};
 use codesprout_core::hosting::{PullRequest, RemoteRef};
+use codesprout_core::repo::CommitOrder;
 use codesprout_core::{Commit, CommitDetails, FileChange, Refs, Status};
 use eframe::egui;
 
@@ -290,6 +291,8 @@ pub struct RepoTab {
     pub commit_index: HashMap<String, usize>,
     pub ref_map: HashMap<String, Vec<RefBadge>>,
     pub loaded: bool,
+    /// Order `commits` were loaded in: changing the setting reloads them on the next refresh.
+    pub loaded_order: Option<CommitOrder>,
     pub error: Option<String>,
     pub refreshing: bool,
     pub refresh_again: bool,
@@ -349,6 +352,7 @@ impl RepoTab {
             commit_index: HashMap::new(),
             ref_map: HashMap::new(),
             loaded: false,
+            loaded_order: None,
             error: None,
             refreshing: false,
             refresh_again: false,

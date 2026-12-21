@@ -486,6 +486,44 @@ fn file_history_follows_renames_and_blame() {
 }
 
 #[test]
+fn log_by_date_or_by_parent() {
+    let tmp = tmpdir();
+    let repo = new_repo(tmp.path(), "order");
+    // commits on two branches with interleaved dates
+    let dated = |args: &[&str], t: u32| {
+        let date = format!("@{} +0000", 1_700_000_000 + t);
+        let opts = codesprout_core::runner::Opts::default().with_env("GIT_AUTHOR_DATE", date.clone()).with_env("GIT_COMMITTER_DATE", date);
+        let o = codesprout_core::runner::run(&repo, args, &opts).expect("git");
+        assert!(o.ok(), "git {:?}: {}", args, o.stderr);
+    };
+    dated(&["commit", "--allow-empty", "-m", "A"], 0);
+    g::create_branch(&repo, "feat", None, false).unwrap();
+    dated(&["commit", "--allow-empty", "-m", "M1"], 300);
+    g::checkout(&repo, "feat").unwrap();
+    dated(&["commit", "--allow-empty", "-m", "F1"], 200);
+    dated(&["commit", "--allow-empty", "-m", "F2"], 400);
+    g::checkout(&repo, "main").unwrap();
+    dated(&["merge", "--no-ff", "-m", "X", "feat"], 500);
+
+    let subjects = |order| g::log_ordered(&repo, 100, true, order).unwrap().into_iter().map(|c| c.subject).collect::<Vec<_>>();
+    assert_eq!(subjects(g::CommitOrder::Date), ["X", "F2", "M1", "F1", "A"]);
+    let topo = subjects(g::CommitOrder::Topo);
+    let pos = |s: &str| topo.iter().position(|x| x == s).unwrap();
+    // the commits of feat stay together
+    assert_eq!(pos("F1"), pos("F2") + 1);
+    assert_eq!((topo.first().unwrap().as_str(), topo.last().unwrap().as_str()), ("X", "A"));
+
+    // the explorer accepts either order: every parent after its children
+    let refs = g::refs(&repo).unwrap();
+    for order in g::CommitOrder::ALL {
+        let log = g::log_ordered(&repo, 100, true, order).unwrap();
+        let l = layout(&log, &refs, false, ColumnMode::Chronological);
+        assert_eq!(l.nodes.len(), log.len());
+        assert!(l.lanes.iter().any(|x| x.name == "feat"));
+    }
+}
+
+#[test]
 fn search_by_message_author_content_and_path() {
     let tmp = tmpdir();
     let repo = new_repo(tmp.path(), "search");
@@ -496,12 +534,12 @@ fn search_by_message_author_content_and_path() {
     write(&repo, "x.txt", "alpha\ngamma(1)\n");
     commit_all(&repo, "gamma");
     let subj = |v: Vec<codesprout_core::Commit>| v.into_iter().map(|c| c.subject).collect::<Vec<_>>();
-    assert_eq!(subj(history::search(&repo, "fix:", SearchMode::Message, true, 100).unwrap()), ["Fix: beta"]);
-    assert_eq!(history::search(&repo, "tester", SearchMode::Author, true, 100).unwrap().len(), 3);
-    assert_eq!(subj(history::search(&repo, "gamma(1)", SearchMode::Content, true, 100).unwrap()), ["gamma"]);
-    assert_eq!(subj(history::search(&repo, "gam+a", SearchMode::Regex, true, 100).unwrap()), ["gamma"]);
-    assert_eq!(subj(history::search(&repo, "y", SearchMode::Path, true, 100).unwrap()), ["Fix: beta"]);
-    assert!(history::search(&repo, "   ", SearchMode::Message, true, 100).unwrap().is_empty());
+    assert_eq!(subj(history::search(&repo, "fix:", SearchMode::Message, true, 100, g::CommitOrder::Date).unwrap()), ["Fix: beta"]);
+    assert_eq!(history::search(&repo, "tester", SearchMode::Author, true, 100, g::CommitOrder::Date).unwrap().len(), 3);
+    assert_eq!(subj(history::search(&repo, "gamma(1)", SearchMode::Content, true, 100, g::CommitOrder::Date).unwrap()), ["gamma"]);
+    assert_eq!(subj(history::search(&repo, "gam+a", SearchMode::Regex, true, 100, g::CommitOrder::Date).unwrap()), ["gamma"]);
+    assert_eq!(subj(history::search(&repo, "y", SearchMode::Path, true, 100, g::CommitOrder::Date).unwrap()), ["Fix: beta"]);
+    assert!(history::search(&repo, "   ", SearchMode::Message, true, 100, g::CommitOrder::Date).unwrap().is_empty());
 }
 
 #[test]

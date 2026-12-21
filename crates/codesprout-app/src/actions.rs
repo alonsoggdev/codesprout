@@ -668,6 +668,7 @@ impl App {
     pub fn run_search(&mut self) {
         let max = self.store.settings.max_commits.max(1000);
         let all = self.store.settings.all_branches;
+        let order = self.store.settings.commit_order;
         let Some(t) = self.tab_mut() else { return };
         let q = t.search.query.trim().to_string();
         if q.is_empty() {
@@ -680,7 +681,7 @@ impl App {
         let path = t.path.clone();
         let key = t.key.clone();
         self.bus.spawn(
-            move || history::search(&path, &q, mode, all, max),
+            move || history::search(&path, &q, mode, all, max, order),
             move |app, r| {
                 let Some(t) = app.tab_by_key(&key) else { return };
                 t.search.running = false;

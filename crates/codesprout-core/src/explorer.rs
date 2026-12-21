@@ -153,8 +153,8 @@ struct Tip {
     is_current: bool,
 }
 
-/// Computes the explorer layout. `commits` must be in `git log --date-order` order (newest
-/// first, children before parents). `worktree` adds an "uncommitted changes" node after HEAD.
+/// Computes the explorer layout. `commits` must be in `git log --date-order` or
+/// `--topo-order` order (children before parents). `worktree` adds an "uncommitted changes" node after HEAD.
 pub fn layout(commits: &[Commit], refs: &Refs, worktree: bool, mode: ColumnMode) -> Layout {
     let n = commits.len();
     let index: HashMap<&str, usize> = commits.iter().enumerate().map(|(i, c)| (c.hash.as_str(), i)).collect();
