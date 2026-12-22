@@ -79,7 +79,7 @@ La app busca versiones nuevas en las [releases de GitHub](https://github.com/alo
 | Protección del trabajo | «Deshacer» la última operación (commit, merge, rebase, reset, checkout…) y rehacerla; copia en la lista de stashes antes de descartar o de un reset hard; al cambiar de rama con cambios pendientes, elegir entre llevarlos o guardarlos en un stash; `--autostash` en pull, merge y rebase; push forzado con `--force-if-includes`; bloqueo de operaciones mientras hay un merge o rebase a medias; aviso de `index.lock` huérfano, de submódulos desactualizados y de LFS sin instalar |
 | Mantenimiento | Comprobar la integridad del repositorio (`git fsck`), optimizarlo (`git maintenance`), activar `rerere`, confiar en carpetas de otro usuario (`safe.directory`). Necesita Git 2.30 o posterior |
 | git-flow | Features, releases y hotfixes sin instalar nada, compatible con la configuración de git-flow (AVH). Al empezar, tus cambios pendientes van a la rama nueva o a un stash; no se empieza ni finaliza sobre una rama por detrás de su remoto |
-| Cuentas y SSO | Inicio de sesión en GitHub, GitLab, Bitbucket y Azure DevOps a través de Git Credential Manager (navegador y SSO). Si Git o SSH piden una contraseña o la frase de una clave, la app muestra su propio diálogo |
+| Cuentas y SSO | Inicio de sesión en GitHub, GitLab, Bitbucket y Azure DevOps a través de Git Credential Manager (navegador y SSO). Se puede elegir en qué navegador y perfil iniciar sesión, y sale elegido el último que hayas usado: en Windows, entre los abiertos; en Linux, entre los instalados (en macOS solo para GitHub). Si Git o SSH piden una contraseña o la frase de una clave, la app muestra su propio diálogo |
 | Pull requests | Lista de PRs abiertas, crear una PR (o abrir la página de creación), clonar desde la lista de tus repositorios |
 | Remotos | Añadir, renombrar, cambiar URL, eliminar |
 | Submódulos, worktrees y LFS | Inicializar, actualizar, abrir y añadir submódulos; crear, abrir y eliminar worktrees; patrones, bloqueos y descarga de LFS |
@@ -113,6 +113,8 @@ crates/codesprout-core/   motor Git (sin interfaz)
   src/flow.rs             git-flow
   src/extras.rs           submódulos, LFS, worktrees, parches, archive, plantillas, herramientas externas, acciones
   src/credentials.rs      inicio de sesión con Git Credential Manager
+  src/browser.rs          navegadores y perfiles, para iniciar sesión en ellos (installed.rs: los de Linux y macOS)
+  src/intercept.rs        abre en el navegador elegido las páginas de Git Credential Manager
   src/hosting.rs          APIs de GitHub, GitLab y Bitbucket
   tests/git.rs            tests de integración contra repositorios reales
   src/wsl.rs              repositorios dentro de WSL: rutas, agente y vigilancia de archivos

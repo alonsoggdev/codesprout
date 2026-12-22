@@ -104,6 +104,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let store = Store::load();
+        codesprout_core::credentials::set_accounts(&store.accounts);
         let mut app = App {
             store,
             tabs: vec![],
@@ -212,6 +213,7 @@ impl App {
     }
 
     fn sync_store(&mut self) {
+        codesprout_core::credentials::set_accounts(&self.store.accounts);
         self.store.tabs = self.tabs.iter().map(|t| t.key.clone()).collect();
         self.store.active = self.active.and_then(|i| self.tabs.get(i)).map(|t| t.key.clone());
         self.store.split = self.split.clone();

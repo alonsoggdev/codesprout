@@ -718,6 +718,7 @@ dependencies = [
  "tempfile",
  "trash",
  "ureq",
+ "windows 0.62.2",
 ]
 
 [[package]]

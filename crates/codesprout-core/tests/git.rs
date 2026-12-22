@@ -786,7 +786,11 @@ fn explorer_layout_on_real_history() {
 
 #[test]
 fn hosting_urls_and_credential_hosts() {
-    use codesprout_core::credentials::{is_ssh_url, url_host, Provider};
+    use codesprout_core::credentials::{clean_host, is_ssh_url, url_host, Provider};
+    assert_eq!(clean_host(Provider::GitLab, " https://gitlab.com/ "), "gitlab.com");
+    assert_eq!(clean_host(Provider::GitHub, "github.com/user/repo"), "github.com");
+    assert_eq!(clean_host(Provider::AzureDevOps, "https://org@dev.azure.com/org/project/_git/repo"), "dev.azure.com/org");
+    assert_eq!(clean_host(Provider::AzureDevOps, "org.visualstudio.com"), "org.visualstudio.com");
     use codesprout_core::hosting::RemoteRef;
     assert_eq!(url_host("https://user@github.com/a/b.git").as_deref(), Some("github.com"));
     assert_eq!(url_host("git@gitlab.com:grupo/sub/proyecto.git").as_deref(), Some("gitlab.com"));
