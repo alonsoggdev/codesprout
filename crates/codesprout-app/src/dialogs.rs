@@ -3,13 +3,14 @@
 
 use std::path::PathBuf;
 
+use codesprout_core::browser::{self, Browsers};
 use codesprout_core::credentials::{self, Provider};
 use codesprout_core::flow::{self, FinishOptions, FlowConfig, FlowKind, PendingChanges};
 use codesprout_core::hosting::{self, HostedRepo, RemoteRef};
 use codesprout_core::rebase::{self, TodoAction, TodoEntry};
 use codesprout_core::repo::{self as git, PushArgs};
 use codesprout_core::history::{self, Undo, UndoKind};
-use codesprout_core::{extras, Commit, ResetMode};
+use codesprout_core::{extras, Commit, OpHandle, ResetMode};
 use eframe::egui::{self, Align, Key, Layout, RichText};
 
 use crate::actions::{find_remote_ref, pick_folder};
@@ -92,7 +93,9 @@ pub enum Dialog {
     Output { title: String, text: String },
     Stash { msg: String, untracked: bool, keep_index: bool },
     Settings(Box<SettingsState>),
-    Accounts { host: String, provider: Provider, pending: Option<String>, error: Option<String>, gcm: Option<bool> },
+    /// `pending`: what the user has to do to finish signing in, and how to cancel it.
+    /// `browser`: position in `browsers` of the one to sign in with; `None` is the default one.
+    Accounts { host: String, provider: Provider, pending: Option<(String, OpHandle)>, error: Option<String>, gcm: Option<bool>, browsers: Option<Browsers>, browser: Option<usize> },
     CheckoutRemote { remote_ref: String, name: String, exists: bool, error: Option<String> },
     NewBranch { name: String, start: Option<String>, start_label: String, checkout: bool, error: Option<String> },
     RenameBranch { old: String, new: String, error: Option<String> },
@@ -142,7 +145,7 @@ impl Dialog {
         Dialog::Stash { msg: String::new(), untracked: true, keep_index: false }
     }
     pub fn accounts() -> Self {
-        Dialog::Accounts { host: "github.com".into(), provider: Provider::GitHub, pending: None, error: None, gcm: None }
+        Dialog::Accounts { host: "github.com".into(), provider: Provider::GitHub, pending: None, error: None, gcm: None, browsers: None, browser: None }
     }
     pub fn pending(title: &str, count: usize, carry_to: Option<String>, action: PendingAction) -> Self {
         Dialog::Pending { title: title.into(), count, carry_to, choice: PendingChanges::Carry, action: Some(action) }
@@ -1365,8 +1368,8 @@ impl App {
                     }
                 }
             }
-            Dialog::Accounts { host, provider, pending, error, gcm } => {
-                return self.accounts_body(ui, host, provider, pending, error, gcm);
+            Dialog::Accounts { host, provider, pending, error, gcm, browsers, browser } => {
+                return self.accounts_body(ui, host, provider, pending, error, gcm, browsers, browser);
             }
             Dialog::Settings(s) => return self.settings_body(ui, s),
             Dialog::Update { error } => {
@@ -1378,7 +1381,8 @@ impl App {
         Out::Keep
     }
 
-    fn accounts_body(&mut self, ui: &mut egui::Ui, host: &mut String, provider: &mut Provider, pending: &mut Option<String>, error: &mut Option<String>, gcm: &mut Option<bool>) -> Out {
+    #[allow(clippy::too_many_arguments)]
+    fn accounts_body(&mut self, ui: &mut egui::Ui, host: &mut String, provider: &mut Provider, pending: &mut Option<(String, OpHandle)>, error: &mut Option<String>, gcm: &mut Option<bool>, browsers: &mut Option<Browsers>, browser: &mut Option<usize>) -> Out {
         let c = theme::p();
         ui.heading("Cuentas");
         if gcm.is_none() {
@@ -1441,31 +1445,85 @@ impl App {
             ui.label(widgets::small("Servidor"));
             ui.add(egui::TextEdit::singleline(host).desired_width(240.0)).on_hover_text("Cámbialo para servidores propios (GitHub Enterprise, GitLab autoalojado…)");
         });
+        // again when coming back to the app: the user may have just used another browser
+        let back = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))));
+        if browsers.is_none() || (back && pending.is_none()) {
+            let found = browser::detect();
+            *browser = (!found.default_is_enough).then_some(0);
+            *browsers = Some(found);
+        }
+        let open = browsers.as_ref().filter(|_| provider.can_choose_browser()).map(|b| b.list.as_slice()).unwrap_or_default();
+        if *provider == Provider::AzureDevOps {
+            ui.label(widgets::small("Añade tu organización al servidor: dev.azure.com/mi-organizacion"));
+        }
+        if !open.is_empty() {
+            const DEFAULT: &str = "El predeterminado del sistema";
+            ui.add_enabled_ui(pending.is_none(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(widgets::small("Navegador"));
+                    let selected: &str = browser.and_then(|i| open.get(i)).map_or(DEFAULT, |b| b.label.as_str());
+                    egui::ComboBox::from_id_salt("login-browser").selected_text(selected).width(380.0).truncate().show_ui(ui, |ui| {
+                        for (i, b) in open.iter().enumerate() {
+                            ui.selectable_value(browser, Some(i), &b.label);
+                        }
+                        ui.selectable_value(browser, None, DEFAULT);
+                    });
+                });
+            });
+            if browser.is_some_and(|i| i < open.len()) {
+                ui.label(widgets::small(if provider.device_code() {
+                    "Se abrirá ahí la página de GitHub para que escribas un código. Comprueba en ella que la cuenta es la que quieres."
+                } else {
+                    "Entrarás con la cuenta que tenga la sesión abierta en ese navegador."
+                }));
+            }
+        }
         err(ui, error);
         ui.add_space(8.0);
+        if let Some((msg, op)) = pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.add(egui::Label::new(if op.is_cancelled() { "Cancelando…" } else { msg.as_str() }).wrap());
+            });
+        }
         let mut close = false;
         widgets::right_row(ui, |ui| {
             match pending {
-                Some(h) => {
-                    ui.spinner();
-                    ui.label(format!("Completa el inicio de sesión en el navegador ({h})…"));
+                Some((_, op)) => {
+                    if ui.add_enabled(!op.is_cancelled(), egui::Button::new("Cancelar")).clicked() {
+                        op.cancel();
+                    }
                 }
                 None => {
                     let enabled = self.gcm_version.is_some() && *gcm == Some(true) && !host.trim().is_empty();
                     if widgets::primary_button(ui, &format!("Iniciar sesión en {}", provider.label()), enabled).clicked() {
-                        *pending = Some(host.trim().to_string());
+                        let (pv, h) = (*provider, credentials::clean_host(*provider, host));
+                        let chosen = browser.and_then(|i| open.get(i)).cloned();
+                        // without choosing a browser GCM would answer with the stored account
+                        if chosen.is_none() && pv != Provider::GitHub && self.store.accounts.iter().any(|a| a.provider == pv && a.host == h) {
+                            *error = Some(format!("Ya has iniciado sesión en {h}. Cierra esa sesión para entrar con otra cuenta."));
+                            return;
+                        }
+                        let op = OpHandle::default();
+                        let msg = match &chosen {
+                            Some(_) if pv.device_code() => "Escribe en el navegador el código que muestra Git Credential Manager…".to_string(),
+                            _ if matches!(pv, Provider::GitLab | Provider::Bitbucket) => "Elige el navegador en la ventana de Git Credential Manager y completa ahí el inicio de sesión…".to_string(),
+                            _ => format!("Completa el inicio de sesión en el navegador ({h})…"),
+                        };
+                        *pending = Some((msg, op.clone()));
                         *error = None;
-                        let (pv, h) = (*provider, host.trim().to_string());
-                        self.bus.spawn(move || credentials::login(pv, &h), |app, r| {
+                        self.bus.spawn(move || credentials::login(pv, &h, chosen.as_ref(), &op), |app, r| {
                             let mut msg = None;
                             match &r {
-                                Ok(a) => {
-                                    app.store.accounts.retain(|x| !(x.host == a.host && x.username == a.username));
+                                Ok(Some(a)) => {
+                                    // each Azure DevOps organization uses a single account
+                                    let single = a.provider == Provider::AzureDevOps;
+                                    app.store.accounts.retain(|x| !(x.host == a.host && (single || x.username == a.username)));
                                     app.store.accounts.push(a.clone());
                                     app.persist();
                                     msg = Some(format!("Sesión iniciada como {} en {}", a.username, a.provider.label()));
                                 }
-                                Err(_) => {}
+                                Ok(None) | Err(_) => {}
                             }
                             for d in app.dialogs.iter_mut() {
                                 if let Dialog::Accounts { pending, error, .. } = d {

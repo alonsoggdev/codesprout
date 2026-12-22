@@ -107,7 +107,7 @@ impl OpHandle {
     }
 }
 
-fn kill_tree(pid: u32) {
+pub(crate) fn kill_tree(pid: u32) {
     #[cfg(windows)]
     {
         let mut cmd = Command::new("taskkill");
@@ -140,6 +140,8 @@ pub struct Opts<'a> {
     pub env: Vec<(&'a str, String)>,
     pub max_buffer: usize,
     pub allow_fail: bool,
+    /// Opens in this browser the pages the command would open in the default one.
+    pub browser: Option<&'a crate::browser::Browser>,
 }
 
 impl<'a> Opts<'a> {
@@ -208,7 +210,11 @@ pub(crate) fn collect(mut cmd: Command, opts: &Opts) -> Result<Output> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().map_err(|e| {
+    let spawned = match opts.browser.cloned() {
+        Some(b) => crate::intercept::spawn(cmd, b),
+        None => cmd.spawn(),
+    };
+    let mut child = spawned.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             anyhow!("No se encontró Git. Instálalo (https://git-scm.com) y asegúrate de que está en el PATH.")
         } else {
