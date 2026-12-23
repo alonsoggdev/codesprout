@@ -828,7 +828,11 @@ pub fn last_commit_message(repo: &Path) -> Result<String> {
     if !has_head(repo) {
         return Ok(String::new());
     }
-    Ok(out(repo, &["log", "-1", "--format=%B"])?.trim_end().to_string())
+    commit_message(repo, "HEAD")
+}
+
+pub fn commit_message(repo: &Path, hash: &str) -> Result<String> {
+    Ok(out(repo, &["log", "-1", "--format=%B", hash, "--"])?.trim_end().to_string())
 }
 
 pub fn unmerged_paths(repo: &Path) -> Vec<String> {
@@ -1076,6 +1080,26 @@ pub fn cherry_pick(repo: &Path, hash: &str, is_merge: bool) -> Result<OpResult> 
     conflict_aware(repo, &args, &Opts::default())
 }
 
+/// Leaves the changes of a commit staged, on top of whatever was staged already. Git does not
+/// consider it in progress even if there are conflicts: it cannot be aborted, only resolved and
+/// committed or discarded. So in that case the changes there were before are saved in the stash
+/// list; returns whether they were.
+pub fn cherry_pick_no_commit(repo: &Path, hash: &str, is_merge: bool) -> Result<(OpResult, bool)> {
+    if !unmerged_paths(repo).is_empty() {
+        bail!("Hay archivos en conflicto: resuélvelos antes de hacer cherry-pick.");
+    }
+    let msg = "CodeSprout: copia antes de cherry-pick";
+    let copy = out(repo, &["stash", "create", msg])?.trim().to_string();
+    let mut args = vec!["cherry-pick", "--no-commit"];
+    if is_merge {
+        args.extend(["-m", "1"]);
+    }
+    args.push(hash);
+    let r = conflict_aware(repo, &args, &Opts::default())?;
+    let saved = r.conflicts && !copy.is_empty() && git(repo, &["stash", "store", "-m", msg, &copy], &Opts::default()).is_ok();
+    Ok((r, saved))
+}
+
 pub fn revert(repo: &Path, hash: &str, is_merge: bool) -> Result<OpResult> {
     let args: Vec<&str> =
         if is_merge { vec!["revert", "--no-edit", "-m", "1", hash] } else { vec!["revert", "--no-edit", hash] };
@@ -1223,6 +1247,12 @@ pub fn push(repo: &Path, a: &PushArgs, op: Option<&OpHandle>) -> Result<()> {
     args.push(&a.remote);
     args.push(&spec);
     git(repo, &args, &Opts::op(op))?;
+    Ok(())
+}
+
+/// Makes a local branch stop following its remote branch.
+pub fn unset_upstream(repo: &Path, branch: &str) -> Result<()> {
+    git(repo, &["branch", "--unset-upstream", branch], &Opts::default())?;
     Ok(())
 }
 

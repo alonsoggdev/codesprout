@@ -317,6 +317,79 @@ fn stash_cherry_pick_revert_reset() {
 }
 
 #[test]
+fn cherry_pick_without_commit() {
+    let tmp = tmpdir();
+    let repo = new_repo(tmp.path(), "pick");
+    write(&repo, "a.txt", "1\n2\n3\n4\n5\n6\n7\n");
+    commit_all(&repo, "base");
+    let main = g::refs(&repo).unwrap().current_branch.unwrap();
+    g::create_branch(&repo, "other", None, true).unwrap();
+    write(&repo, "a.txt", "uno\n2\n3\n4\n5\n6\n7\n");
+    let first = commit_all(&repo, "first\n\nbody");
+    write(&repo, "a.txt", "uno\n2\n3\n4\n5\n6\nsiete\n");
+    let second = commit_all(&repo, "second");
+    g::checkout(&repo, &main).unwrap();
+    let head = g::refs(&repo).unwrap().head;
+
+    // two in a row pile up in the index, over the same file
+    assert!(!g::cherry_pick_no_commit(&repo, &first, false).unwrap().0.conflicts);
+    assert!(!g::cherry_pick_no_commit(&repo, &second, false).unwrap().0.conflicts);
+    assert_eq!(read(&repo, "a.txt"), "uno\n2\n3\n4\n5\n6\nsiete\n");
+    let st = g::status(&repo).unwrap();
+    assert_eq!((st.staged.len(), st.unstaged.len(), st.state), (1, 0, None));
+    assert_eq!(g::refs(&repo).unwrap().head, head);
+    assert_eq!(g::commit_message(&repo, &first).unwrap(), "first\n\nbody");
+    g::commit(&repo, "both", CommitFlags::default()).unwrap();
+    assert!(g::status(&repo).unwrap().staged.is_empty());
+
+    // unstaged changes in a file it needs: git refuses and leaves them alone
+    g::reset(&repo, head.as_deref().unwrap(), ResetMode::Hard).unwrap();
+    write(&repo, "a.txt", "mine\n");
+    assert!(g::cherry_pick_no_commit(&repo, &first, false).is_err());
+    assert_eq!(read(&repo, "a.txt"), "mine\n");
+
+    // staged ones that clash: conflicts, but no operation in progress; another pick must wait
+    g::stage(&repo, &["a.txt".to_string()]).unwrap();
+    assert!(g::refs(&repo).unwrap().stashes.is_empty());
+    let (r, saved) = g::cherry_pick_no_commit(&repo, &first, false).unwrap();
+    assert!(r.conflicts && saved);
+    let st = g::status(&repo).unwrap();
+    assert_eq!((st.conflicted.len(), st.state), (1, None));
+    assert!(g::cherry_pick_no_commit(&repo, &second, false).is_err());
+    g::resolve_conflict(&repo, "a.txt", true).unwrap();
+    assert_eq!(read(&repo, "a.txt"), "mine\n");
+    g::commit(&repo, "resolved", CommitFlags::default()).unwrap();
+
+    // discarding the conflicts loses nothing: what was there before is in the stash list
+    g::reset(&repo, head.as_deref().unwrap(), ResetMode::Hard).unwrap();
+    g::discard_all(&repo, false).unwrap();
+    assert_eq!(g::refs(&repo).unwrap().stashes.len(), 1);
+    g::stash_apply(&repo, "stash@{0}", true).unwrap();
+    assert_eq!(read(&repo, "a.txt"), "mine\n");
+}
+
+#[test]
+fn push_tracking_on_and_off() {
+    let tmp = tmpdir();
+    let bare = tmp.path().join("origin.git");
+    sh(tmp.path(), &["init", "--bare", "-b", "main", bare.to_str().unwrap()]);
+    let repo = new_repo(tmp.path(), "local");
+    write(&repo, "f.txt", "a\n");
+    commit_all(&repo, "a1");
+    g::add_remote(&repo, "origin", bare.to_str().unwrap()).unwrap();
+    g::create_branch(&repo, "feature/x", None, true).unwrap();
+    let local = || g::refs(&repo).unwrap().local.into_iter().find(|b| b.name == "feature/x").unwrap();
+    assert_eq!(local().tracked_on("origin"), None);
+    let args = PushArgs { remote: "origin".into(), branch: "feature/x".into(), remote_branch: Some("feature/y".into()), set_upstream: true, ..Default::default() };
+    g::push(&repo, &args, None).unwrap();
+    assert_eq!(local().tracked_on("origin"), Some("feature/y"));
+    assert_eq!(local().tracked_on("backup"), None);
+    g::unset_upstream(&repo, "feature/x").unwrap();
+    assert_eq!(local().tracked_on("origin"), None);
+    assert!(g::refs(&repo).unwrap().remote.iter().any(|r| r.remote == "origin" && r.branch == "feature/y"));
+}
+
+#[test]
 fn clone_remotes_fetch_push_pull_upstream() {
     let tmp = tmpdir();
     let root = tmp.path();

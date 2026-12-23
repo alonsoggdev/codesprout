@@ -89,6 +89,13 @@ pub struct LocalBranch {
     pub gone: bool,
 }
 
+impl LocalBranch {
+    /// Its upstream branch if it is on `remote`, even if it no longer exists there (`gone`).
+    pub fn tracked_on(&self, remote: &str) -> Option<&str> {
+        self.upstream_branch.as_deref().filter(|_| self.upstream_remote.as_deref() == Some(remote))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RemoteBranch {
     pub remote: String,

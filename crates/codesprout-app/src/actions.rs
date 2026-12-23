@@ -156,7 +156,7 @@ impl App {
         }
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let handle = OpHandle::new(Some(tx));
-        self.progress = Some(Progress { title: title.into(), lines: vec![], handle: handle.clone(), done: None, started: Instant::now() });
+        self.progress = Some(Progress { title: title.into(), lines: vec![], handle: handle.clone(), done: None, started: Instant::now(), details: false, notes: vec![] });
         self.busy = Some(title.to_string());
         let sender = self.sender();
         std::thread::spawn(move || {
@@ -179,7 +179,11 @@ impl App {
                 app.busy = None;
                 match r {
                     Ok(v) => {
-                        app.progress = None;
+                        // whoever opened the details is reading them: they close the dialog
+                        match &mut app.progress {
+                            Some(p) if p.details => p.done = Some(Ok(())),
+                            _ => app.progress = None,
+                        }
                         done(app, v);
                     }
                     Err(e) => {
@@ -1113,22 +1117,53 @@ impl App {
     }
 
     pub fn cherry_pick(&mut self, hash: String, subject: String, is_merge: bool) {
-        let label = self.tab().map(|t| t.branch_label()).unwrap_or_default();
-        let short = hash[..8.min(hash.len())].to_string();
+        let onto = self.tab().map(|t| t.branch_label()).unwrap_or_default();
         if self.blocked_by_operation() {
             return;
         }
-        self.confirm("Cherry-pick", &format!("Aplicar «{subject}» ({short}) sobre {label}."), None, "Cherry-pick", false, move |app| {
-            app.with_pending("Cherry-pick", None, move |app, pending| {
-                let Some(p) = app.path() else { return };
-                let h = hash.clone();
-                app.op("Cherry-pick", move || stash_first(&p, pending, "cherry-pick").and_then(|_| git::cherry_pick(&p, &h, is_merge)), move |app, r| {
-                    if !app.handle_conflicts(&r, "El cherry-pick") {
-                        app.ok(stashed_note("Cherry-pick completado", pending));
-                    }
-                });
+        self.dialogs.push(Dialog::CherryPick { hash, subject, onto, is_merge, no_commit: false });
+    }
+
+    pub fn do_cherry_pick(&mut self, hash: String, is_merge: bool, no_commit: bool) {
+        if no_commit {
+            return self.cherry_pick_no_commit(hash, is_merge);
+        }
+        self.with_pending("Cherry-pick", None, move |app, pending| {
+            let Some(p) = app.path() else { return };
+            app.op("Cherry-pick", move || stash_first(&p, pending, "cherry-pick").and_then(|_| git::cherry_pick(&p, &hash, is_merge)), move |app, r| {
+                if !app.handle_conflicts(&r, "El cherry-pick") {
+                    app.ok(stashed_note("Cherry-pick completado", pending));
+                }
             });
         });
+    }
+
+    /// Leaves the changes staged and the original message in the commit box. The uncommitted
+    /// changes stay where they are, so several picks can be gathered in one commit.
+    fn cherry_pick_no_commit(&mut self, hash: String, is_merge: bool) {
+        let Some(t) = self.tab() else { return };
+        let (p, key) = (t.path.clone(), t.key.clone());
+        self.op(
+            "Cherry-pick",
+            move || {
+                let (r, saved) = git::cherry_pick_no_commit(&p, &hash, is_merge)?;
+                Ok((r, saved, git::commit_message(&p, &hash).unwrap_or_default()))
+            },
+            move |app, (r, saved, msg)| {
+                if let Some(t) = app.tab_by_key(&key) {
+                    if t.message.trim().is_empty() {
+                        t.message = msg;
+                    }
+                }
+                app.set_view(View::Changes);
+                if r.conflicts {
+                    let copy = if saved { " Lo que tenías sin confirmar está también en la lista de stashes." } else { "" };
+                    app.toast(format!("El cherry-pick ha generado conflictos. Resuélvelos en «Cambios» y confirma, o usa «Descartar» para dejarlo.{copy}"), ToastKind::Warn);
+                } else {
+                    app.ok("Cambios aplicados sin hacer commit");
+                }
+            },
+        );
     }
 
     pub fn revert_commit(&mut self, hash: String, subject: String, is_merge: bool) {
@@ -1311,6 +1346,8 @@ pub fn friendly_error(msg: &str) -> String {
         format!("{msg}\n\nParece un problema de credenciales: inicia sesión desde «Cuentas» (arriba a la derecha).")
     } else if l.contains(".lock': file exists") {
         format!("{msg}\n\nOtro proceso de Git está trabajando en este repositorio, o uno anterior se cerró sin terminar y dejó su archivo de bloqueo.")
+    } else if l.contains("local changes to the following files would be overwritten") {
+        format!("{msg}\n\nTienes cambios sin confirmar en esos archivos y no se ha tocado nada: confírmalos o guárdalos en un stash y vuelve a intentarlo.")
     } else if l.contains("force-if-includes") || l.contains("stale info") || l.contains("remote ref updated since checkout") {
         format!("{msg}\n\nEl remoto tiene commits que no has integrado (quizá llegaron con un fetch automático). Haz pull o revísalos antes de forzar el push.")
     } else if l.contains("permission denied (publickey)") || l.contains("host key verification failed") {

@@ -56,14 +56,62 @@ pub struct PullRow {
     on: bool,
 }
 
+/// What a push does with the upstream of a branch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Track {
+    /// Leave it as it is.
+    Keep,
+    /// Follow the remote branch it is pushed to.
+    On,
+    /// Follow none.
+    Off,
+}
+
 /// A local branch in the push dialog.
 pub struct PushRow {
     local: String,
     ahead: u32,
     published: bool,
     remote_branch: String,
-    track: bool,
+    /// Its upstream now (`remote/branch`), on any remote.
+    upstream: Option<String>,
+    track: Track,
     on: bool,
+}
+
+impl PushRow {
+    /// A branch that is not on the remote yet will follow the one it creates; the others keep
+    /// what they have.
+    fn new(b: &codesprout_core::LocalBranch, remote: &str, refs: &codesprout_core::Refs, on: bool) -> Self {
+        let remote_branch = b.tracked_on(remote).unwrap_or(&b.name).to_string();
+        let published = b.upstream.is_some() && !b.gone || refs.remote.iter().any(|r| r.remote == remote && r.branch == remote_branch);
+        let track = if published { Track::Keep } else { Track::On };
+        PushRow { local: b.name.clone(), ahead: b.ahead, published, remote_branch, upstream: b.upstream.clone(), track, on }
+    }
+
+    /// Checkbox with three states: checked (on), empty (off) and filled (keep).
+    fn track_check(&mut self, ui: &mut egui::Ui, remote: &str) {
+        let keep = self.track == Track::Keep;
+        let mut checked = self.track == Track::On;
+        let r = ui.add(egui::Checkbox::without_text(&mut checked).indeterminate(keep));
+        if keep {
+            let (icon, _) = ui.spacing().icon_rectangles(r.rect);
+            ui.painter().rect_filled(icon, 2.0, ui.style().interact(&r).fg_stroke.color);
+        }
+        if r.clicked() {
+            self.track = match self.track {
+                Track::Keep => Track::On,
+                Track::On => Track::Off,
+                Track::Off => Track::Keep,
+            };
+        }
+        let now = self.upstream.as_ref().map_or("no sigue a ninguna rama remota".to_string(), |u| format!("sigue a {u}"));
+        r.on_hover_text(match self.track {
+            Track::Keep => format!("Mantener el seguimiento como está: ahora {now}."),
+            Track::On => format!("Activar el seguimiento: la rama seguirá a {remote}/{}.", self.remote_branch.trim()),
+            Track::Off => "Desactivar el seguimiento: la rama no seguirá a ninguna rama remota.".into(),
+        });
+    }
 }
 
 /// Remote branch a local branch pulls from on `remote`: its upstream there, else one with the same name.
@@ -73,12 +121,6 @@ fn pull_source(b: &codesprout_core::LocalBranch, remote: &str, branches: &[(Stri
         _ if branches.iter().any(|(r, br)| r == remote && br == &b.name) => b.name.clone(),
         _ => String::new(),
     }
-}
-
-/// Remote branch a local branch is pushed to on `remote`, and whether to start tracking it.
-fn push_target(b: &codesprout_core::LocalBranch, remote: &str) -> (String, bool) {
-    let name = if b.upstream_remote.as_deref() == Some(remote) { b.upstream_branch.clone().unwrap_or(b.name.clone()) } else { b.name.clone() };
-    (name, b.upstream.is_none() || b.gone)
 }
 
 const REBASE_ACTIONS: [&str; 6] = ["Mantener", "Cambiar mensaje", "Combinar (squash)", "Combinar sin mensaje (fixup)", "Parar para editar", "Eliminar"];
@@ -101,6 +143,7 @@ pub enum Dialog {
     RenameBranch { old: String, new: String, error: Option<String> },
     DeleteBranch { name: String, force: bool, remote_too: bool, upstream: Option<(String, String, String)> },
     Merge { options: Vec<String>, target: String, fixed: Option<String>, no_ff: bool },
+    CherryPick { hash: String, subject: String, onto: String, is_merge: bool, no_commit: bool },
     Reset { hash: String, label: String, mode: ResetMode },
     Tag { hash: String, name: String, msg: String, push: bool, remote: String, remotes: Vec<String>, sign: bool, error: Option<String> },
     DeleteTag { name: String, remote: Option<String>, remote_too: bool },
@@ -229,6 +272,7 @@ impl App {
         let esc = ctx.input(|i| i.key_pressed(Key::Escape));
         let mut out = Out::Keep;
         let width = match &d {
+            Dialog::Push { .. } => 720.0,
             Dialog::Settings(_) | Dialog::InteractiveRebase { .. } | Dialog::Clone { .. } => 640.0,
             Dialog::CreatePr { .. } | Dialog::Output { .. } | Dialog::Accounts { .. } | Dialog::Update { .. } => 560.0,
             _ => 460.0,
@@ -353,6 +397,22 @@ impl App {
                     if let Some(a) = action.take() {
                         a(self, c);
                     }
+                    return Out::Close;
+                }
+            }
+            Dialog::CherryPick { hash, subject, onto, is_merge, no_commit } => {
+                ui.heading("Cherry-pick");
+                ui.label(format!("Aplicar «{subject}» ({}) sobre {onto}.", &hash[..8.min(hash.len())]));
+                check(ui, no_commit, "No hacer commit todavía (--no-commit)");
+                if *no_commit {
+                    ui.label(widgets::small("Los cambios quedarán preparados en «Cambios», junto a los que ya tengas, para revisarlos y confirmarlos tú."));
+                }
+                let (cancel, ok) = buttons(ui, "Cherry-pick", false, !busy);
+                if cancel {
+                    return Out::Close;
+                }
+                if ok || !busy && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    self.do_cherry_pick(hash.clone(), *is_merge, *no_commit);
                     return Out::Close;
                 }
             }
@@ -749,15 +809,19 @@ impl App {
                 ui.label("Marca las ramas que quieres enviar al remoto.");
                 field_label(ui, "Remoto");
                 if widgets::combo(ui, "push-remote", remote, remotes) {
-                    let locals = self.tab().and_then(|t| t.refs.as_ref()).map(|r| r.local.clone()).unwrap_or_default();
+                    let refs = self.tab().and_then(|t| t.refs.clone()).unwrap_or_default();
                     for row in rows.iter_mut() {
-                        if let Some(b) = locals.iter().find(|b| b.name == row.local) {
-                            (row.remote_branch, row.track) = push_target(b, remote);
+                        if let Some(b) = refs.local.iter().find(|b| b.name == row.local) {
+                            *row = PushRow::new(b, remote, &refs, row.on);
                         }
                     }
                 }
                 ui.add_space(4.0);
-                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                // the remote names get all the width the local ones, the badges and the checks leave
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let longest = rows.iter().map(|r| ui.painter().layout_no_wrap(r.local.clone(), font.clone(), egui::Color32::WHITE).size().x).fold(0.0, f32::max);
+                let field = (ui.available_width() - longest - 210.0).max(240.0);
+                egui::ScrollArea::both().max_height(260.0).show(ui, |ui| {
                     egui::Grid::new("push-rows").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
                         ui.label(widgets::small("Rama local"));
                         ui.label("");
@@ -774,8 +838,9 @@ impl App {
                                 }
                             });
                             ui.label(widgets::small("→"));
-                            ui.add_enabled(row.on, egui::TextEdit::singleline(&mut row.remote_branch).desired_width(150.0));
-                            ui.add_enabled(row.on, egui::Checkbox::without_text(&mut row.track)).on_hover_text("Establecer como rama de seguimiento (upstream)");
+                            // add_sized: in a grid, desired_width cannot make the column wider
+                            ui.add_enabled_ui(row.on, |ui| ui.add_sized([field, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut row.remote_branch).vertical_align(Align::Center)));
+                            ui.add_enabled_ui(row.on, |ui| row.track_check(ui, remote));
                             ui.end_row();
                         }
                     });
@@ -792,9 +857,10 @@ impl App {
                     if let Some(r) = selected.iter().find(|r| r.remote_branch.trim().is_empty()) {
                         *error = Some(format!("Indica la rama remota de {}.", r.local));
                     } else if let Some(p) = path {
+                        let untrack: Vec<String> = selected.iter().filter(|r| r.track == Track::Off && r.upstream.is_some()).map(|r| r.local.clone()).collect();
                         let jobs: Vec<PushArgs> = selected
                             .iter()
-                            .map(|x| PushArgs { remote: remote.clone(), branch: x.local.clone(), remote_branch: Some(x.remote_branch.trim().to_string()), set_upstream: x.track, force: *force, tags: *tags })
+                            .map(|x| PushArgs { remote: remote.clone(), branch: x.local.clone(), remote_branch: Some(x.remote_branch.trim().to_string()), set_upstream: x.track == Track::On, force: *force, tags: *tags })
                             .collect();
                         let names: Vec<String> = jobs.iter().map(|j| j.branch.clone()).collect();
                         let targets = jobs.iter().map(|j| format!("{remote}/{}", j.remote_branch.as_deref().unwrap_or_default())).collect::<Vec<_>>().join(", ");
@@ -807,7 +873,8 @@ impl App {
                                         if h.is_cancelled() {
                                             anyhow::bail!("Cancelado");
                                         }
-                                        if let Err(e) = git::push(&p, a, Some(h)) {
+                                        let res = git::push(&p, a, Some(h)).and_then(|_| if untrack.contains(&a.branch) { git::unset_upstream(&p, &a.branch) } else { Ok(()) });
+                                        if let Err(e) = res {
                                             failed.push(format!("{}: {e}", a.branch));
                                         }
                                     }
@@ -1821,10 +1888,7 @@ impl App {
         let mut rows: Vec<PushRow> = r
             .local
             .iter()
-            .map(|l| {
-                let (remote_branch, track) = push_target(l, &remote);
-                PushRow { local: l.name.clone(), ahead: l.ahead, published: l.upstream.is_some() && !l.gone, remote_branch, track, on: l.name == initial.name }
-            })
+            .map(|l| PushRow::new(l, &remote, &r, l.name == initial.name))
             .collect();
         rows.sort_by_key(|x| !x.on);
         self.dialogs.push(Dialog::Push { remotes: r.remotes.clone(), remote, rows, tags: false, force: false, error: None });
@@ -1922,6 +1986,7 @@ impl App {
                 if problems.is_empty() {
                     app.ok("El repositorio está en buen estado");
                 } else {
+                    app.progress = None;
                     let text = format!("git fsck ha encontrado problemas:\n\n{}", problems.join("\n"));
                     app.dialogs.push(Dialog::output("Comprobar integridad", &text));
                 }

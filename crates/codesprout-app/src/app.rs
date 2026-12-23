@@ -57,6 +57,10 @@ pub struct Progress {
     pub handle: OpHandle,
     pub done: Option<Result<(), String>>,
     pub started: Instant,
+    /// "Ver detalles técnicos" is open: the dialog stays when the operation ends.
+    pub details: bool,
+    /// Notifications that arrived after it ended, shown here instead of on top.
+    pub notes: Vec<(ToastKind, String)>,
 }
 
 /// Extra facts gathered on each refresh.
@@ -229,6 +233,10 @@ impl App {
     // ---------------------------------------------------------------- notifications
 
     pub fn toast(&mut self, text: impl Into<String>, kind: ToastKind) {
+        if let Some(p) = self.progress.as_mut().filter(|p| matches!(p.done, Some(Ok(())))) {
+            p.notes.push((kind, text.into()));
+            return;
+        }
         let until = match kind {
             ToastKind::Error | ToastKind::Warn => None,
             _ => Some(Instant::now() + Duration::from_millis(2200)),
@@ -1337,6 +1345,9 @@ impl App {
                     None => {
                         ui.add(egui::Spinner::new().size(18.0));
                     }
+                    Some(Ok(())) if p.notes.iter().any(|(k, _)| matches!(k, ToastKind::Warn | ToastKind::Error)) => {
+                        icons::show(ui, Icon::Alert, 18.0, c.yellow);
+                    }
                     Some(Ok(())) => {
                         icons::show(ui, Icon::Check, 18.0, c.green);
                     }
@@ -1363,13 +1374,19 @@ impl App {
                         }
                     }
                 }
-                Some(Ok(())) => {
+                Some(Ok(())) if p.notes.is_empty() => {
                     ui.label("Completado.");
+                }
+                Some(Ok(())) => {
+                    for (_, text) in &p.notes {
+                        ui.add(egui::Label::new(text).wrap());
+                    }
                 }
                 Some(Err(e)) => widgets::error_box(ui, e),
             }
             ui.add_space(8.0);
-            egui::CollapsingHeader::new(widgets::small("Ver detalles técnicos")).id_salt("progress-log").default_open(false).show(ui, |ui| {
+            // one id per operation: each starts folded
+            let details = egui::CollapsingHeader::new(widgets::small("Ver detalles técnicos")).id_salt(("progress-log", p.started)).default_open(false).show(ui, |ui| {
                 egui::Frame::new().fill(c.bg).corner_radius(6).inner_margin(8).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     egui::ScrollArea::vertical().max_height(180.0).stick_to_bottom(true).show(ui, |ui| {
@@ -1382,6 +1399,7 @@ impl App {
                     });
                 });
             });
+            p.details = details.openness > 0.5;
             ui.add_space(8.0);
             widgets::right_row(ui, |ui| match &p.done {
                 None => {
