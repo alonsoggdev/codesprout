@@ -15,6 +15,7 @@ use eframe::egui::{self, Align, Key, Layout, RichText};
 
 use crate::actions::{find_remote_ref, pick_folder};
 use crate::app::{App, ToastKind};
+use crate::repo_state::RepoTab;
 use crate::store::{ActionScope, CustomAction, ThemePref};
 use crate::theme;
 use crate::widgets::{self, field_label, text_field};
@@ -139,7 +140,8 @@ pub enum Dialog {
     /// `browser`: position in `browsers` of the one to sign in with; `None` is the default one.
     Accounts { host: String, provider: Provider, pending: Option<(String, OpHandle)>, error: Option<String>, gcm: Option<bool>, browsers: Option<Browsers>, browser: Option<usize> },
     CheckoutRemote { remote_ref: String, name: String, exists: bool, error: Option<String> },
-    NewBranch { name: String, start: Option<String>, start_label: String, checkout: bool, error: Option<String> },
+    /// Created from HEAD, or from the commit in `picker` if `from_commit`.
+    NewBranch { name: String, from_commit: bool, picker: CommitPicker, checkout: bool, error: Option<String> },
     RenameBranch { old: String, new: String, error: Option<String> },
     DeleteBranch { name: String, force: bool, remote_too: bool, upstream: Option<(String, String, String)> },
     Merge { options: Vec<String>, target: String, fixed: Option<String>, no_ff: bool },
@@ -252,6 +254,91 @@ fn check(ui: &mut egui::Ui, v: &mut bool, text: &str) {
     ui.checkbox(v, text);
 }
 
+/// List of the loaded commits, with a filter, to choose one.
+pub struct CommitPicker {
+    hash: Option<String>,
+    filter: String,
+    /// Scroll to the chosen commit the next time the list is drawn.
+    reveal: bool,
+}
+
+impl CommitPicker {
+    fn filter_id() -> egui::Id {
+        egui::Id::new("commit-picker-filter")
+    }
+
+    /// Returns whether Enter was pressed in the filter, which chooses the first match.
+    fn show(&mut self, ui: &mut egui::Ui, t: &RepoTab) -> bool {
+        const ROW: f32 = 44.0;
+        const VISIBLE: f32 = 5.0;
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut self.filter)
+                .id(Self::filter_id())
+                .hint_text("Filtrar por mensaje, autor, rama, etiqueta o hash")
+                .desired_width(f32::INFINITY),
+        );
+        self.reveal |= field.changed();
+        let q = self.filter.trim().to_lowercase();
+        let found: Vec<&Commit> = t.commits.iter().filter(|c| q.is_empty() || crate::views::history::matches(t, c, &q)).collect();
+        // a commit older than the ones loaded, or of a branch that is not shown
+        let typed = (found.is_empty() && (4..=64).contains(&q.len()) && q.bytes().all(|b| b.is_ascii_hexdigit())).then(|| q.clone());
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if enter && !q.is_empty() {
+            if let Some(h) = found.first().map(|c| c.hash.clone()).or_else(|| typed.clone()) {
+                self.hash = Some(h);
+            }
+        }
+        egui::Frame::new().fill(theme::p().bg).corner_radius(6).inner_margin(4).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut area = egui::ScrollArea::vertical().id_salt("commit-picker").max_height(ROW * VISIBLE).min_scrolled_height(ROW * VISIBLE).auto_shrink([false, false]);
+            if std::mem::take(&mut self.reveal) {
+                let i = found.iter().position(|c| Some(&c.hash) == self.hash.as_ref()).unwrap_or(0);
+                area = area.vertical_scroll_offset(i.saturating_sub(2) as f32 * ROW);
+            }
+            area.show_rows(ui, ROW, found.len().max(1), |ui, range| {
+                if found.is_empty() {
+                    match typed {
+                        Some(h) => {
+                            let chosen = self.hash.as_ref() == Some(&h);
+                            let text = format!("Usar {h} (no está en el historial cargado)");
+                            if widgets::row(ui, chosen, ROW, |ui| _ = ui.add(egui::Label::new(text).selectable(false))).clicked() {
+                                self.hash = Some(h);
+                            }
+                        }
+                        None => _ = ui.label(widgets::muted("Ningún commit coincide.")),
+                    }
+                    return;
+                }
+                for c in &found[range] {
+                    let chosen = self.hash.as_ref() == Some(&c.hash);
+                    let resp = widgets::row(ui, chosen, ROW, |ui| {
+                        // two lines: long branch names must not leave the subject without room
+                        ui.vertical(|ui| {
+                            ui.add_space(3.0);
+                            ui.add(egui::Label::new(&c.subject).selectable(false).truncate());
+                            ui.horizontal(|ui| {
+                                let info = format!("{} · {} · {}", &c.hash[..8], widgets::short_date(c.time), c.author);
+                                ui.add(egui::Label::new(widgets::small(info)).selectable(false));
+                                crate::views::history::ref_badges(ui, t.ref_map.get(&c.hash));
+                            });
+                        });
+                    });
+                    if resp.on_hover_text(format!("{}\n{} · {}", c.subject, c.author, widgets::full_time(c.time))).clicked() {
+                        self.hash = Some(c.hash.clone());
+                    }
+                }
+            });
+        });
+        // the filter or the scroll can hide the chosen commit: always say which one it is
+        let chosen = match &self.hash {
+            Some(h) => format!("Elegido: {} · {}", &h[..8.min(h.len())], t.commit(h).map_or("no está en el historial cargado", |c| &c.subject)),
+            None => "Elige un commit de la lista.".into(),
+        };
+        ui.add(egui::Label::new(widgets::small(chosen)).truncate());
+        enter
+    }
+}
+
 /// Text field for a branch name that turns what is typed into a valid name on the fly.
 fn branch_name_field(ui: &mut egui::Ui, name: &mut String, hint: &str) -> egui::Response {
     let r = text_field(ui, name, hint);
@@ -273,7 +360,7 @@ impl App {
         let mut out = Out::Keep;
         let width = match &d {
             Dialog::Push { .. } => 720.0,
-            Dialog::Settings(_) | Dialog::InteractiveRebase { .. } | Dialog::Clone { .. } => 640.0,
+            Dialog::Settings(_) | Dialog::InteractiveRebase { .. } | Dialog::Clone { .. } | Dialog::NewBranch { .. } => 640.0,
             Dialog::CreatePr { .. } | Dialog::Output { .. } | Dialog::Accounts { .. } | Dialog::Update { .. } => 560.0,
             _ => 460.0,
         };
@@ -463,26 +550,44 @@ impl App {
                     return Out::Close;
                 }
             }
-            Dialog::NewBranch { name, start, start_label, checkout, error } => {
+            Dialog::NewBranch { name, from_commit, picker, checkout, error } => {
                 ui.heading("Nueva rama");
                 field_label(ui, "Nombre");
-                branch_name_field(ui, name, "feature/mi_rama").request_focus();
-                ui.label(widgets::small(format!("Desde: {start_label}")));
+                let name_field = branch_name_field(ui, name, "feature/mi_rama");
+                if !ui.memory(|m| m.has_focus(CommitPicker::filter_id())) {
+                    name_field.request_focus();
+                }
+                field_label(ui, "Crear desde");
+                let mut picked_with_enter = false;
+                if let Some(t) = self.tab() {
+                    let detached = t.refs.as_ref().is_some_and(|r| r.current_branch.is_none());
+                    let head = if detached { t.branch_label() } else { format!("La rama activa: {} (HEAD)", t.branch_label()) };
+                    ui.radio_value(from_commit, false, head);
+                    ui.radio_value(from_commit, true, "Un commit concreto");
+                    if *from_commit {
+                        picked_with_enter = picker.show(ui, t);
+                    }
+                }
                 check(ui, checkout, "Cambiar a la nueva rama");
                 err(ui, error);
                 let (cancel, ok) = buttons(ui, "Crear rama", false, !busy);
                 if cancel {
                     return Out::Close;
                 }
-                if ok || ui.input(|i| i.key_pressed(Key::Enter)) {
+                if ok || (!picked_with_enter && ui.input(|i| i.key_pressed(Key::Enter))) {
                     let n = git::branch_name(name);
-                    let exists = self.tab().and_then(|t| t.refs.as_ref()).is_some_and(|r| r.local.iter().any(|b| b.name == n));
+                    let refs = self.tab().and_then(|t| t.refs.as_ref());
+                    let exists = refs.is_some_and(|r| r.local.iter().any(|b| b.name == n));
+                    let start = picker.hash.clone().filter(|_| *from_commit);
+                    let at_head = start.is_none() || start == refs.and_then(|r| r.head.clone());
                     if n.is_empty() {
                         *error = Some("Escribe un nombre para la rama.".into());
                     } else if exists {
                         *error = Some(format!("Ya existe una rama llamada «{n}»."));
+                    } else if *from_commit && start.is_none() {
+                        *error = Some("Elige el commit desde el que crear la rama.".into());
                     } else if let Some(p) = path {
-                        let (s, co) = (start.clone(), *checkout);
+                        let (s, co) = (start, *checkout);
                         let label = n.clone();
                         if !co {
                             self.op("Crear rama", move || git::create_branch(&p, &n, s.as_deref(), false), move |app, _| app.ok(format!("Rama {label} creada")));
@@ -492,7 +597,7 @@ impl App {
                             return Out::Close;
                         }
                         // from the current commit the changes simply stay; from elsewhere, ask
-                        let ask = if s.is_some() { Some(n.clone()) } else { None };
+                        let ask = if at_head { None } else { Some(n.clone()) };
                         let run = move |app: &mut App, pending: Option<PendingChanges>| {
                             let pc = pending.unwrap_or_default();
                             app.op("Crear rama", move || git::switch_with(&p, pc, &n, || git::create_branch(&p, &n, s.as_deref(), true)), move |app, r| {
@@ -1775,19 +1880,17 @@ impl App {
 
     // ---------------------------------------------------------------- openers
 
+    /// With `start` the dialog opens on that commit; without it, on HEAD, and the commit selected
+    /// in the history is only the suggestion if the user prefers to choose one.
     pub fn open_new_branch(&mut self, start: Option<String>) {
         let Some(t) = self.tab() else { return };
         if !t.has_head() {
             return;
         }
-        let start_label = match &start {
-            Some(h) => {
-                let s = t.commit(h).map(|c| c.subject.clone()).unwrap_or_default();
-                format!("{} · {}", &h[..8.min(h.len())], s)
-            }
-            None => format!("{} (HEAD)", t.branch_label()),
-        };
-        self.dialogs.push(Dialog::NewBranch { name: String::new(), start, start_label, checkout: true, error: None });
+        let from_commit = start.is_some();
+        let hash = start.or_else(|| t.selected.clone().filter(|h| t.commit(h).is_some()));
+        let picker = CommitPicker { hash, filter: String::new(), reveal: true };
+        self.dialogs.push(Dialog::NewBranch { name: String::new(), from_commit, picker, checkout: true, error: None });
     }
 
     pub fn open_rename_branch(&mut self, name: String) {

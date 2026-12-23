@@ -1348,6 +1348,8 @@ pub fn friendly_error(msg: &str) -> String {
         format!("{msg}\n\nOtro proceso de Git está trabajando en este repositorio, o uno anterior se cerró sin terminar y dejó su archivo de bloqueo.")
     } else if l.contains("local changes to the following files would be overwritten") {
         format!("{msg}\n\nTienes cambios sin confirmar en esos archivos y no se ha tocado nada: confírmalos o guárdalos en un stash y vuelve a intentarlo.")
+    } else if l.contains("invalid reference") || l.contains("not a valid object name") {
+        format!("{msg}\n\nEse commit o esa rama no existe en este repositorio. Si es reciente, prueba a hacer fetch.")
     } else if l.contains("force-if-includes") || l.contains("stale info") || l.contains("remote ref updated since checkout") {
         format!("{msg}\n\nEl remoto tiene commits que no has integrado (quizá llegaron con un fetch automático). Haz pull o revísalos antes de forzar el push.")
     } else if l.contains("permission denied (publickey)") || l.contains("host key verification failed") {
