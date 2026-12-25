@@ -14,8 +14,10 @@ Cliente Git de escritorio escrito en Rust, con interfaz nativa acelerada por GPU
 ```bash
 cargo run -p codesprout-app --release      # abre la aplicación
 cargo build -p codesprout-app --release    # genera target/release/codesprout(.exe), un único ejecutable de ~10 MB
-cargo test -p codesprout-core              # tests contra repositorios Git reales
+cargo test --workspace                     # tests, también contra repositorios Git reales
 ```
+
+Cada push y cada pull request pasan los tests y clippy en Windows y en Linux (`.github/workflows/ci.yml`).
 
 ## Linux y WSL
 

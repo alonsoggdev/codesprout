@@ -250,7 +250,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Lock => {
             p.rect_stroke(Rect::from_min_max(at(3.0, 7.0), at(13.0, 14.5)), 1.5 * u, st, egui::StrokeKind::Middle);
-            arc(p, at(8.0, 7.0), 3.0 * u, 3.14159, 6.28318, st);
+            arc(p, at(8.0, 7.0), 3.0 * u, std::f32::consts::PI, std::f32::consts::TAU, st);
         }
         Icon::ChevronRight => poly(p, vec![at(6.0, 3.5), at(10.5, 8.0), at(6.0, 12.5)], st),
         Icon::ChevronUp => poly(p, vec![at(3.5, 10.0), at(8.0, 5.5), at(12.5, 10.0)], st),
