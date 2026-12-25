@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use anyhow::{anyhow, bail, Result};
 
 use crate::model::OpResult;
-use crate::repo::{config_value, conflict_aware, safe_join};
+use crate::repo::{config_value, conflict_aware, rev_arg, safe_join};
 use crate::runner::{self, git, out, run, OpHandle, Opts};
 use crate::wsl;
 
@@ -94,8 +94,19 @@ pub fn submodule_add(repo: &Path, url: &str, path: &str, op: Option<&OpHandle>) 
     Ok(())
 }
 
+/// Empties the folder of a submodule, which stays registered. Refuses if it has uncommitted work:
+/// there would be no way to get it back. Its commits are kept in the repository's `.git`.
 pub fn submodule_deinit(repo: &Path, path: &str) -> Result<()> {
-    git(repo, &["submodule", "deinit", "-f", "--", path], &Opts::default())?;
+    let folder = crate::repo::safe_join(repo, path)?;
+    if folder.join(".git").exists() {
+        let changes = out(&folder, &["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?;
+        if !changes.trim().is_empty() {
+            bail!("«{path}» tiene cambios sin confirmar y se perderían. Ábrelo y confírmalos, guárdalos o descártalos antes de desactivarlo.");
+        }
+    }
+    // without -f git checks it again, also that it is at the commit recorded by the repository
+    git(repo, &["submodule", "deinit", "--", path], &Opts::default())
+        .map_err(|e| anyhow!("Git no ha desactivado «{path}» para no perder trabajo. Si está en otro commit, pulsa antes «Actualizar».\n{e}"))?;
     Ok(())
 }
 
@@ -258,9 +269,9 @@ pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>> {
 pub fn worktree_add(repo: &Path, path: &Path, branch: &str, new_branch: bool) -> Result<()> {
     let p = wsl::arg_path(repo, path);
     let args: Vec<&str> = if new_branch {
-        vec!["worktree", "add", "-b", branch, &p]
+        vec!["worktree", "add", "-b", branch, "--", &p]
     } else {
-        vec!["worktree", "add", &p, branch]
+        vec!["worktree", "add", "--", &p, branch]
     };
     git(repo, &args, &Opts::default())?;
     Ok(())
@@ -299,7 +310,8 @@ pub fn create_patches(repo: &Path, hashes: &[String], dir: &Path) -> Result<Vec<
 
 /// Saves the diff of a commit (or of `from..to`) as a single patch file.
 pub fn save_diff_patch(repo: &Path, from: &str, to: &str, file: &Path) -> Result<()> {
-    let r = git(repo, &["diff", "--binary", "--no-color", "--no-ext-diff", from, to, "--"], &Opts::default())?;
+    let (from, to) = (rev_arg(repo, from)?, rev_arg(repo, to)?);
+    let r = git(repo, &["diff", "--binary", "--no-color", "--no-ext-diff", &from, &to, "--"], &Opts::default())?;
     std::fs::write(file, r.stdout)?;
     Ok(())
 }
@@ -386,8 +398,8 @@ pub fn difftool(repo: &Path, path: &str, staged: bool, range: Option<(&str, &str
         args.push("--cached".into());
     }
     if let Some((a, b)) = range {
-        args.push(a.into());
-        args.push(b.into());
+        args.push(rev_arg(repo, a)?);
+        args.push(rev_arg(repo, b)?);
     }
     args.push("--".into());
     args.push(path.into());
@@ -400,7 +412,7 @@ pub fn mergetool(repo: &Path, path: &str) -> Result<OpResult> {
     if !r.ok() {
         return Err(runner::failure(&r, &["mergetool"]));
     }
-    Ok(OpResult { conflicts: false, output: runner::clean_output(&r.stderr) })
+    Ok(OpResult { output: runner::clean_output(&r.stderr), ..Default::default() })
 }
 
 fn spawn_git_detached(repo: &Path, args: &[String]) -> Result<()> {

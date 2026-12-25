@@ -202,7 +202,9 @@ fn click(t: &mut crate::repo_state::RepoTab, kind: ListKind, f: &FileChange, fil
 }
 
 fn keyboard(ui: &mut egui::Ui, app: &mut App, idx: usize, defer: &mut Defer) {
-    if ui.ctx().wants_keyboard_input() || !app.dialogs.is_empty() {
+    // with a split screen, only the pane with the focus: the keys of the others would act on
+    // files the user is not looking at
+    if !app.pane_focused || ui.ctx().wants_keyboard_input() || !app.dialogs.is_empty() {
         return;
     }
     let t = &mut app.tabs[idx];
@@ -368,6 +370,9 @@ fn commit_box(ui: &mut egui::Ui, app: &mut App, idx: usize, defer: &mut Defer) {
         });
     });
     let r = ui.add(egui::TextEdit::multiline(&mut t.message).hint_text("Resumen en la primera línea…\n\nDescripción opcional").desired_rows(4).desired_width(f32::INFINITY));
+    if r.changed() {
+        defer.push(Box::new(|a| a.draft_changed()));
+    }
     if r.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter)) {
         defer.push(Box::new(|a| a.do_commit()));
     }

@@ -351,7 +351,8 @@ pub fn detail(ui: &mut egui::Ui, app: &mut App, idx: usize, defer: &mut Defer) {
                     }
                 }));
             }
-            let (f, hash, base) = (f.clone(), d.hash.clone(), d.base.clone());
+            let (base, hash) = d.file_range(i);
+            let (f, hash, base) = (f.clone(), hash.to_string(), base.to_string());
             r.context_menu(|ui| commit_file_menu(ui, &f, &hash, &base, defer));
         }
     });
@@ -360,7 +361,7 @@ pub fn detail(ui: &mut egui::Ui, app: &mut App, idx: usize, defer: &mut Defer) {
     match &mut t.detail_diff {
         Some(m) => {
             let f = m.file.clone();
-            let (hash, base) = (d.hash.clone(), d.base.clone());
+            let (base, hash) = m.range.clone().unwrap_or_else(|| (d.base.clone(), d.hash.clone()));
             super::diff::header(&mut ru, &f.path, f.orig.as_deref(), |ui| {
                 if icons::button(ui, Icon::History, "Historial del archivo").clicked() {
                     let p = f.path.clone();

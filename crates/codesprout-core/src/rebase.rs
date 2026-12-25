@@ -45,6 +45,8 @@ pub struct TodoEntry {
 pub struct Plan {
     /// Oldest first, as git applies them.
     pub commits: Vec<Commit>,
+    /// The whole message of each commit: rewording starts from it, so its body is not lost.
+    pub messages: Vec<String>,
     /// The rebase would flatten merge commits.
     pub has_merges: bool,
 }
@@ -57,8 +59,11 @@ pub fn plan(repo: &Path, base: Option<&str>) -> Result<Plan> {
         None => "HEAD".into(),
     };
     let commits = parse_log(&out(repo, &["log", "--reverse", "--no-merges", LOG_FORMAT, &range, "--"])?);
+    let text = out(repo, &["log", "--reverse", "--no-merges", "--format=%B%x00", &range, "--"])?;
+    let mut messages: Vec<String> = text.split('\0').map(|m| m.trim().to_string()).collect();
+    messages.resize(commits.len(), String::new());
     let merges = out(repo, &["rev-list", "--merges", "--count", &range, "--"])?;
-    Ok(Plan { commits, has_merges: merges.trim() != "0" })
+    Ok(Plan { commits, messages, has_merges: merges.trim() != "0" })
 }
 
 pub fn build_todo(entries: &[TodoEntry], msg_dir: &Path) -> Result<(String, Vec<(std::path::PathBuf, String)>)> {

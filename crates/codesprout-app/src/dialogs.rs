@@ -349,7 +349,17 @@ fn branch_name_field(ui: &mut egui::Ui, name: &mut String, hint: &str) -> egui::
 }
 
 impl App {
+    /// Asks before running `action`, which is about the repository that is active now: if it is
+    /// another one when the user accepts, nothing is done.
     pub fn confirm(&mut self, title: &str, msg: &str, detail: Option<String>, label: &str, danger: bool, action: impl FnOnce(&mut App) + 'static) {
+        let asked = self.active_key();
+        let action = move |app: &mut App| {
+            if app.active_key() == asked {
+                action(app);
+            } else {
+                app.toast("Has cambiado de repositorio con el diálogo abierto, así que no se ha hecho nada.", ToastKind::Warn);
+            }
+        };
         self.dialogs.push(Dialog::Confirm { title: title.into(), msg: msg.into(), detail, label: label.into(), danger, action: Some(Box::new(action)) });
     }
 
@@ -787,7 +797,7 @@ impl App {
                 if *untracked > 0 {
                     check(ui, with_untracked, &format!("Eliminar también {}", widgets::plural(*untracked, "archivo sin seguimiento", "archivos sin seguimiento")));
                 }
-                ui.label(widgets::small("Antes se guarda una copia en la lista de stashes, y los archivos sin seguimiento van a la papelera."));
+                ui.label(widgets::small("Antes se guarda una copia en la lista de stashes, y los archivos sin seguimiento van a la papelera. Los ignorados no se tocan."));
                 let (cancel, ok) = buttons(ui, "Descartar todo", true, !busy);
                 if cancel {
                     return Out::Close;
@@ -1065,7 +1075,7 @@ impl App {
                 if !accounts.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(widgets::small("Tus repositorios:"));
-                        for a in accounts.iter().filter(|a| a.provider != Provider::AzureDevOps) {
+                        for a in accounts.iter().filter(|a| hosting::has_api(a.provider, &a.host)) {
                             if ui.selectable_label(*provider == Some(a.provider), format!("{} ({})", a.provider.label(), a.username)).clicked() && !*loading {
                                 *provider = Some(a.provider);
                                 *loading = true;
@@ -1433,7 +1443,7 @@ impl App {
                 ui.add_space(8.0);
                 let mut act = 0;
                 widgets::right_row(ui, |ui| {
-                    if r.provider != Provider::AzureDevOps && widgets::primary_button(ui, "Crear", !busy).clicked() {
+                    if hosting::has_api(r.provider, &r.host) && widgets::primary_button(ui, "Crear", !busy).clicked() {
                         act = 1;
                     }
                     if ui.button("Abrir en el navegador").clicked() {
@@ -2042,7 +2052,7 @@ impl App {
                     match &r {
                         Ok(plan) => {
                             *has_merges = plan.has_merges;
-                            *rows = Some(plan.commits.iter().map(|c| RebaseRow { message: c.subject.clone(), commit: c.clone(), action: 0 }).collect());
+                            *rows = Some(plan.commits.iter().zip(&plan.messages).map(|(c, m)| RebaseRow { message: m.clone(), commit: c.clone(), action: 0 }).collect());
                             if plan.commits.is_empty() {
                                 *error = Some("No hay commits que reescribir después de ese punto.".into());
                             }

@@ -29,6 +29,42 @@ fn cached(key: String, f: impl FnOnce() -> Result<String>) -> Result<String> {
     Ok(v)
 }
 
+/// An index of its own, to build trees or write files without touching the repository's.
+struct TempIndex<'a> {
+    repo: &'a Path,
+    file: PathBuf,
+}
+
+impl<'a> TempIndex<'a> {
+    fn new(repo: &'a Path) -> Result<Self> {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = git_dir(repo)?.join("codesprout");
+        fs::create_dir_all(&dir)?;
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Self { repo, file: dir.join(format!("index-{}-{n}", std::process::id())) })
+    }
+
+    fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<runner::Output> {
+        let opts = Opts { input, ..Opts::literal() }.with_env("GIT_INDEX_FILE", wsl::arg_path(self.repo, &self.file));
+        run(self.repo, args, &opts)
+    }
+
+    /// Runs git with this index and fails if git does. Returns its output, trimmed.
+    fn git(&self, args: &[&str], input: Option<&[u8]>) -> Result<String> {
+        let r = self.run(args, input)?;
+        if !r.ok() {
+            return Err(failure(&r, args));
+        }
+        Ok(r.text().trim().to_string())
+    }
+}
+
+impl Drop for TempIndex<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.file);
+    }
+}
+
 /// Lexically normalizes `p` (resolves `.` and `..` without touching the disk).
 pub fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -512,7 +548,16 @@ pub fn commit_details(repo: &Path, hash: &str) -> Result<CommitDetails> {
     let mut args = vec!["diff"];
     args.extend(DIFF_ARGS);
     args.extend(["-z", "-M", "--name-status", &base, p[0], "--"]);
-    let ns = out(repo, &args)?;
+    let mut files = parse_name_status(&out(repo, &args)?);
+    let untracked = stashed_untracked(repo, &parents)?;
+    let untracked = match untracked {
+        Some((commit, new)) => {
+            let first = files.len();
+            files.extend(new);
+            Some(StashedUntracked { commit, base: empty_tree(repo)?, first })
+        }
+        None => None,
+    };
     let sig_code = p[8].chars().next().unwrap_or('N');
     Ok(CommitDetails {
         hash: p[0].into(),
@@ -526,8 +571,26 @@ pub fn commit_details(repo: &Path, hash: &str) -> Result<CommitDetails> {
         signature: Some(Signature { code: sig_code, signer: p[9].into(), key: p[10].into() }),
         message: p[11..].join("\0").trim_end().to_string(),
         base,
-        files: parse_name_status(&ns),
+        files,
+        untracked,
     })
+}
+
+/// The commit where a stash with these parents keeps the files that git was not tracking, and
+/// those files. None for anything else: an octopus merge has three parents too.
+fn stashed_untracked(repo: &Path, parents: &[String]) -> Result<Option<(String, Vec<FileChange>)>> {
+    let [_, _, third] = parents else { return Ok(None) };
+    let info = out(repo, &["log", "-1", "--format=%P%x00%s", third, "--"])?;
+    if !info.trim_end().strip_prefix('\0').is_some_and(|subject| subject.starts_with("untracked files on ")) {
+        return Ok(None);
+    }
+    let mut args = vec!["diff"];
+    args.extend(DIFF_ARGS);
+    let empty = empty_tree(repo)?;
+    args.extend(["-z", "--no-renames", "--name-status", &empty, third, "--"]);
+    // git adds that commit even when there were no untracked files
+    let files = parse_name_status(&out(repo, &args)?);
+    Ok((!files.is_empty()).then(|| (third.clone(), files)))
 }
 
 fn diff_result(r: runner::Output) -> DiffText {
@@ -551,12 +614,13 @@ pub fn commit_file_diff(repo: &Path, base: &str, hash: &str, file: &FileChange, 
 
 /// Diff between two arbitrary revisions (compare view). `file` restricts it to one path.
 pub fn range_diff(repo: &Path, from: &str, to: &str, file: Option<&FileChange>, o: &DiffOptions) -> Result<DiffText> {
+    let (from, to) = (rev_arg(repo, from)?, rev_arg(repo, to)?);
     let extra = o.args();
     let mut args: Vec<&str> = vec!["diff"];
     args.extend(DIFF_ARGS);
     args.push("-M");
     args.extend(extra.iter().map(String::as_str));
-    args.extend([from, to, "--"]);
+    args.extend([from.as_str(), to.as_str(), "--"]);
     let paths = file.map(|f| f.paths()).unwrap_or_default();
     args.extend(paths.iter().map(String::as_str));
     let r = git(repo, &args, &Opts { max_buffer: MAX_DIFF_BYTES, ..Opts::literal() })?;
@@ -564,14 +628,17 @@ pub fn range_diff(repo: &Path, from: &str, to: &str, file: Option<&FileChange>, 
 }
 
 pub fn range_files(repo: &Path, from: &str, to: &str) -> Result<Vec<FileChange>> {
+    let (from, to) = (rev_arg(repo, from)?, rev_arg(repo, to)?);
     let mut args = vec!["diff"];
     args.extend(DIFF_ARGS);
-    args.extend(["-z", "-M", "--name-status", from, to, "--"]);
+    args.extend(["-z", "-M", "--name-status", &from, &to, "--"]);
     Ok(parse_name_status(&out(repo, &args)?))
 }
 
+/// Diff of the uncommitted changes of a file. It always has some context: this diff is what hunks
+/// and lines are staged from, and without context git may apply them somewhere else.
 pub fn working_diff(repo: &Path, file: &FileChange, staged: bool, o: &DiffOptions) -> Result<DiffText> {
-    let extra = o.args();
+    let extra = DiffOptions { context: o.context.map(|c| c.max(1)), ..o.clone() }.args();
     let mut args: Vec<&str> = vec!["diff"];
     args.extend(DIFF_ARGS);
     args.push("-M");
@@ -721,14 +788,16 @@ pub fn unstage_all(repo: &Path) -> Result<()> {
 
 /// Saves the uncommitted changes of tracked files as a stash entry without touching the
 /// working tree, so whatever is about to be discarded can be recovered from the stash list.
-/// Returns false when there was nothing to save. Skipped (false) while there are conflicts,
-/// since git cannot stash an unmerged index.
+/// Returns false when there was nothing to save.
 pub fn backup_changes(repo: &Path, what: &str) -> Result<bool> {
-    if !unmerged_paths(repo).is_empty() {
-        return Ok(false);
-    }
     let msg = format!("CodeSprout: copia antes de {what}");
-    let hash = out(repo, &["stash", "create", &msg])?.trim().to_string();
+    let unmerged = unmerged_paths(repo);
+    let hash = if unmerged.is_empty() {
+        out(repo, &["stash", "create", &msg])?.trim().to_string()
+    } else {
+        stash_with_conflicts(repo, &msg, &unmerged)
+            .map_err(|e| anyhow!("No se pudo guardar la copia de seguridad, así que no se ha descartado nada: {e}"))?
+    };
     if hash.is_empty() {
         return Ok(false);
     }
@@ -737,18 +806,49 @@ pub fn backup_changes(repo: &Path, what: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// `git stash create` for a repository with files in conflict, which git refuses. The files are
+/// saved as they are on disk, with their conflict markers; what was staged is saved too, except
+/// for the ones in conflict. Returns an empty string when there is nothing to save.
+fn stash_with_conflicts(repo: &Path, msg: &str, unmerged: &[String]) -> Result<String> {
+    let index = TempIndex::new(repo)?;
+    fs::copy(git_dir(repo)?.join("index"), &index.file)?;
+    let mut args = vec!["reset", "-q", "HEAD"];
+    args.extend(FROM_STDIN);
+    index.git(&args, Some(&pathspec_input(unmerged)))?;
+    let staged = index.git(&["write-tree"], None)?;
+    index.git(&["add", "-u"], None)?;
+    // in conflict but not in HEAD: `add -u` does not know them
+    let on_disk: Vec<String> = unmerged.iter().filter(|p| safe_join(repo, p).is_ok_and(|f| f.symlink_metadata().is_ok())).cloned().collect();
+    if !on_disk.is_empty() {
+        let mut args = vec!["add", "-A"];
+        args.extend(FROM_STDIN);
+        index.git(&args, Some(&pathspec_input(&on_disk)))?;
+    }
+    let files = index.git(&["write-tree"], None)?;
+    let head = out(repo, &["rev-parse", "HEAD^{tree}"])?;
+    if files == head.trim() && staged == head.trim() {
+        return Ok(String::new());
+    }
+    // a stash is a merge commit of HEAD and the index
+    let staged = index.git(&["commit-tree", &staged, "-p", "HEAD", "-m", &format!("index: {msg}")], None)?;
+    index.git(&["commit-tree", &files, "-p", "HEAD", "-p", &staged, "-m", msg], None)
+}
+
 /// Discards tracked changes (after saving a copy in the stash list) and moves untracked files
 /// to the trash. Returns whether a copy was saved.
 pub fn discard(repo: &Path, tracked: &[String], untracked: &[String]) -> Result<bool> {
     let mut saved = false;
     if !tracked.is_empty() {
         saved = backup_changes(repo, "descartar")?;
+    }
+    // first the part that may not be possible, so if it fails nothing has been discarded
+    trash_untracked(repo, untracked)?;
+    if !tracked.is_empty() {
         let input = pathspec_input(tracked);
         let mut args = vec!["checkout", "-q"];
         args.extend(FROM_STDIN);
         git(repo, &args, &Opts { input: Some(&input), ..Opts::literal() })?;
     }
-    trash_untracked(repo, untracked)?;
     Ok(saved)
 }
 
@@ -766,6 +866,30 @@ fn trash_untracked(repo: &Path, untracked: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// What «Descartar todo» sends to the trash: every untracked file, but neither the ignored ones
+/// nor other repositories inside this one. A folder goes whole only if it has none of them.
+pub fn untracked_to_discard(repo: &Path) -> Result<Vec<String>> {
+    let list = |extra: &[&str]| -> Result<Vec<String>> {
+        let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z"];
+        args.extend(extra);
+        Ok(out(repo, &args)?.split('\0').filter(|p| !p.is_empty()).map(Into::into).collect())
+    };
+    // folders come as "dir/"; one that is still there when listing file by file is a repository
+    let (files, nested): (Vec<String>, Vec<String>) = list(&[])?.into_iter().partition(|p| !p.ends_with('/'));
+    let ignored = list(&["--ignored", "--directory"])?;
+    let mut res = Vec::new();
+    for entry in list(&["--directory"])? {
+        if !entry.ends_with('/') {
+            res.push(entry);
+        } else if nested.iter().chain(&ignored).any(|p| p.starts_with(&entry)) || safe_join(repo, &entry)?.join(".git").exists() {
+            res.extend(files.iter().filter(|p| p.starts_with(&entry)).cloned());
+        } else {
+            res.push(entry.trim_end_matches('/').to_string());
+        }
+    }
+    Ok(res)
+}
+
 /// Discards every change, saving a copy of the tracked ones in the stash list first; untracked
 /// files go to the trash instead of being deleted. Returns whether a copy was saved.
 pub fn discard_all(repo: &Path, include_untracked: bool) -> Result<bool> {
@@ -778,10 +902,7 @@ pub fn discard_all(repo: &Path, include_untracked: bool) -> Result<bool> {
         false
     };
     if include_untracked {
-        // untracked folders come as one "dir/" entry, so they are trashed whole
-        let list = out(repo, &["ls-files", "--others", "--exclude-standard", "--directory", "-z"])?;
-        let paths: Vec<String> = list.split('\0').map(|p| p.trim_end_matches('/')).filter(|p| !p.is_empty()).map(Into::into).collect();
-        trash_untracked(repo, &paths)?;
+        trash_untracked(repo, &untracked_to_discard(repo)?)?;
     }
     Ok(saved)
 }
@@ -824,6 +945,15 @@ pub fn commit(repo: &Path, message: &str, flags: CommitFlags) -> Result<String> 
     Ok(out(repo, &["rev-parse", "HEAD"])?.trim().to_string())
 }
 
+/// Fails if `branch` (none: detached) is not the current branch or its last commit is not `commit`:
+/// the one that was going to be modified is not the last one any more.
+pub fn require_head(repo: &Path, branch: Option<&str>, commit: &str) -> Result<()> {
+    if current_branch(repo).as_deref() != branch || out(repo, &["rev-parse", "HEAD"])?.trim() != commit {
+        bail!("El último commit ya no es el que ibas a modificar: revisa el mensaje y vuelve a marcar «Modificar último».");
+    }
+    Ok(())
+}
+
 pub fn last_commit_message(repo: &Path) -> Result<String> {
     if !has_head(repo) {
         return Ok(String::new());
@@ -843,18 +973,19 @@ pub fn unmerged_paths(repo: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Commands that may stop with conflicts resolve with `conflicts: true` instead of failing.
+/// Commands that may stop with conflicts resolve with `conflicts: true` instead of failing. So do
+/// the ones that finish but leave conflicts when git brings back the changes set aside.
 pub fn conflict_aware(repo: &Path, args: &[&str], opts: &Opts) -> Result<OpResult> {
     let r = run(repo, args, opts)?;
     if r.cancelled {
         return Err(failure(&r, args));
     }
     let output = clean_output(&format!("{}\n{}", r.text(), r.stderr));
-    if r.ok() {
-        return Ok(OpResult { conflicts: false, output });
-    }
     if !unmerged_paths(repo).is_empty() {
-        return Ok(OpResult { conflicts: true, output });
+        return Ok(OpResult { conflicts: true, autostash: r.ok(), output });
+    }
+    if r.ok() {
+        return Ok(OpResult { output, ..Default::default() });
     }
     Err(failure(&r, args))
 }
@@ -921,7 +1052,43 @@ pub fn check_ref_name(repo: &Path, is_branch: bool, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The full name of what `name` means for the user (a branch before a remote branch, and that
+/// before a tag) and whether git understands the same with the short name.
+fn resolve_ref(repo: &Path, name: &str) -> Result<Option<(String, bool)>> {
+    const KINDS: [&str; 3] = ["refs/heads/", "refs/remotes/", "refs/tags/"];
+    let short = KINDS.iter().find_map(|k| name.strip_prefix(k)).unwrap_or(name);
+    let [head, remote, tag] = KINDS.map(|k| format!("{k}{short}"));
+    let other = format!("refs/{short}");
+    let text = out(repo, &["for-each-ref", "--format=%(refname)", &head, &remote, &tag, &other])?;
+    let exists = |r: &&String| text.lines().any(|l| l == r.as_str());
+    let full = if short == name { [&head, &remote, &tag].into_iter().find(exists) } else { [&head, &remote, &tag].into_iter().find(|r| *r == name).filter(exists) };
+    let Some(full) = full else { return Ok(None) };
+    // the order git looks in; names like FETCH_HEAD are files of its own, and come before
+    let first = [&other, &tag, &head, &remote].into_iter().find(exists);
+    let special = !short.contains('/') && short.ends_with("HEAD");
+    Ok(Some((full.clone(), first == Some(full) && !special && !short.starts_with('-'))))
+}
+
+/// How to write a branch, remote branch, tag or commit on a git command line. Usually as it is,
+/// but a name can be ambiguous (a branch and a tag called the same) or look like an option: a
+/// remote can have a branch called `--exec=…`, and `git rebase --exec=…` runs it.
+pub fn rev_arg(repo: &Path, name: &str) -> Result<String> {
+    if name == "HEAD" || (name.len() >= 40 && name.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Ok(name.to_string());
+    }
+    match resolve_ref(repo, name)? {
+        Some((full, false)) => Ok(full),
+        Some((_, true)) => Ok(name.to_string()),
+        None if name.starts_with('-') => bail!("«{name}» no existe en este repositorio."),
+        None => Ok(name.to_string()),
+    }
+}
+
 pub fn checkout(repo: &Path, reference: &str) -> Result<()> {
+    // here the full name would leave HEAD detached
+    if reference.starts_with('-') {
+        bail!("Git confundiría «{reference}» con una opción: cámbiale el nombre a la rama antes de usarla.");
+    }
     git(repo, &["checkout", reference, "--"], &Opts::default())?;
     Ok(())
 }
@@ -979,11 +1146,12 @@ pub fn switch_with(repo: &Path, pending: PendingChanges, dest: &str, switch: imp
         if r.conflicts {
             return Ok(OpResult {
                 conflicts: true,
+                autostash: true,
                 output: format!("Ya estás en {dest}, pero tus cambios chocan con ella. Resuelve los conflictos; el stash «{msg}» se conserva por si acaso."),
             });
         }
     }
-    Ok(OpResult { conflicts: false, output: String::new() })
+    Ok(OpResult::default())
 }
 
 pub fn checkout_remote(repo: &Path, remote_ref: &str, local_name: &str) -> Result<()> {
@@ -999,8 +1167,9 @@ pub fn checkout_detached(repo: &Path, hash: &str) -> Result<()> {
 
 pub fn create_branch(repo: &Path, name: &str, start: Option<&str>, do_checkout: bool) -> Result<()> {
     check_ref_name(repo, true, name)?;
+    let start = start.map(|s| rev_arg(repo, s)).transpose()?;
     let mut args = if do_checkout { vec!["checkout", "-b", name] } else { vec!["branch", name] };
-    if let Some(s) = start {
+    if let Some(s) = &start {
         args.push(s);
     }
     if do_checkout {
@@ -1012,7 +1181,7 @@ pub fn create_branch(repo: &Path, name: &str, start: Option<&str>, do_checkout: 
 
 pub fn rename_branch(repo: &Path, old: &str, new: &str) -> Result<()> {
     check_ref_name(repo, true, new)?;
-    git(repo, &["branch", "-m", old, new], &Opts::default())?;
+    git(repo, &["branch", "-m", "--", old, new], &Opts::default())?;
     Ok(())
 }
 
@@ -1033,7 +1202,7 @@ pub fn delete_branch(repo: &Path, name: &str, force: bool) -> Result<DeletedBran
         .ok()
         .and_then(|n| n.trim().parse().ok())
         .unwrap_or(0);
-    git(repo, &["branch", if force { "-D" } else { "-d" }, name], &Opts::default())?;
+    git(repo, &["branch", if force { "-D" } else { "-d" }, "--", name], &Opts::default())?;
     Ok(DeletedBranch { hash, unmerged })
 }
 
@@ -1063,16 +1232,26 @@ pub fn delete_gone_branches(repo: &Path, remote: Option<&str>) -> Result<GoneCle
 /// Uncommitted changes are set aside with `--autostash` and come back when the merge ends
 /// (also after resolving its conflicts or aborting it), so an abort cannot lose them.
 pub fn merge(repo: &Path, reference: &str, no_ff: bool) -> Result<OpResult> {
+    let target = rev_arg(repo, reference)?;
     let mut args = vec!["merge", "--no-edit", "--autostash"];
     if no_ff {
         args.push("--no-ff");
     }
-    args.push(reference);
+    // git would write the full name in the message
+    let message = [("refs/heads/", "branch"), ("refs/remotes/", "remote-tracking branch"), ("refs/tags/", "tag")]
+        .iter()
+        .find_map(|(prefix, kind)| Some(format!("Merge {kind} '{}'", target.strip_prefix(prefix)?)))
+        .map(|m| current_branch(repo).map_or(m.clone(), |b| format!("{m} into {b}")));
+    if let Some(m) = &message {
+        args.extend(["-m", m]);
+    }
+    args.push(&target);
     conflict_aware(repo, &args, &Opts::default())
 }
 
 pub fn rebase(repo: &Path, onto: &str) -> Result<OpResult> {
-    conflict_aware(repo, &["rebase", "--autostash", onto], &Opts::default())
+    let onto = rev_arg(repo, onto)?;
+    conflict_aware(repo, &["rebase", "--autostash", &onto], &Opts::default())
 }
 
 pub fn cherry_pick(repo: &Path, hash: &str, is_merge: bool) -> Result<OpResult> {
@@ -1108,8 +1287,9 @@ pub fn revert(repo: &Path, hash: &str, is_merge: bool) -> Result<OpResult> {
 
 /// A hard reset saves the uncommitted changes in the stash list first. Returns whether it did.
 pub fn reset(repo: &Path, target: &str, mode: ResetMode) -> Result<bool> {
+    let target = rev_arg(repo, target)?;
     let saved = mode == ResetMode::Hard && backup_changes(repo, "reset hard")?;
-    git(repo, &["reset", mode.flag(), target, "--"], &Opts::default())?;
+    git(repo, &["reset", mode.flag(), &target, "--"], &Opts::default())?;
     Ok(saved)
 }
 
@@ -1137,9 +1317,10 @@ pub fn resolve_conflict(repo: &Path, file: &str, ours: bool) -> Result<()> {
 
 pub fn create_tag(repo: &Path, name: &str, target: Option<&str>, message: &str, sign: bool) -> Result<()> {
     check_ref_name(repo, false, name)?;
+    let target = target.map(|t| rev_arg(repo, t)).transpose()?;
     let annotated = !message.trim().is_empty() || sign;
     let mut args = if annotated { vec!["tag", if sign { "-s" } else { "-a" }, name, "-F", "-"] } else { vec!["tag", name] };
-    if let Some(t) = target {
+    if let Some(t) = &target {
         args.push(t);
     }
     let msg = if message.trim().is_empty() { name.to_string() } else { message.to_string() };
@@ -1149,7 +1330,7 @@ pub fn create_tag(repo: &Path, name: &str, target: Option<&str>, message: &str, 
 }
 
 pub fn delete_tag(repo: &Path, name: &str) -> Result<()> {
-    git(repo, &["tag", "-d", name], &Opts::default())?;
+    git(repo, &["tag", "-d", "--", name], &Opts::default())?;
     Ok(())
 }
 
@@ -1169,7 +1350,8 @@ pub fn fetch(repo: &Path, remote: Option<&str>, prune: bool, op: Option<&OpHandl
 pub fn pull(repo: &Path, remote: Option<&str>, branch: Option<&str>, use_rebase: bool, op: Option<&OpHandle>) -> Result<OpResult> {
     let target = match (remote, branch) {
         (Some(r), Some(b)) => {
-            git(repo, &["fetch", "--progress", r, b], &Opts::op(op))?;
+            // the full name: a branch called `--upload-pack=…` would be taken as an option, and run
+            git(repo, &["fetch", "--progress", r, &format!("refs/heads/{b}")], &Opts::op(op))?;
             "FETCH_HEAD".to_string()
         }
         _ => {
@@ -1252,7 +1434,7 @@ pub fn push(repo: &Path, a: &PushArgs, op: Option<&OpHandle>) -> Result<()> {
 
 /// Makes a local branch stop following its remote branch.
 pub fn unset_upstream(repo: &Path, branch: &str) -> Result<()> {
-    git(repo, &["branch", "--unset-upstream", branch], &Opts::default())?;
+    git(repo, &["branch", "--unset-upstream", "--", branch], &Opts::default())?;
     Ok(())
 }
 
@@ -1285,8 +1467,50 @@ pub fn stash_save(repo: &Path, message: &str, untracked: bool, keep_index: bool)
     if !message.is_empty() {
         args.extend(["-m", message]);
     }
-    git(repo, &args, &Opts::default())?;
-    Ok(())
+    let before = stash_top(repo);
+    let Err(e) = git(repo, &args, &Opts::default()) else { return Ok(()) };
+    // git saves the stash and then cleans the files. If it cannot replace one (on Windows, because
+    // another program has it open) it stops there, with part of the changes gone from the files
+    let Some(stash) = stash_top(repo).filter(|t| Some(t) != before.as_ref()) else { return Err(e) };
+    if restore_stashed(repo, &stash).unwrap_or(false) {
+        let _ = git(repo, &["stash", "drop", "stash@{0}"], &Opts::default());
+        bail!("No se han podido apartar tus cambios, que siguen como estaban. Puede que otro programa tenga abierto alguno de los archivos: ciérralo y vuelve a intentarlo.\n{e}");
+    }
+    let name = if message.is_empty() { "stash@{0}" } else { message };
+    bail!("No se han podido apartar tus cambios del todo. Están a salvo en el stash «{name}»: cierra el programa que tenga abiertos los archivos y aplícalo para recuperarlos.\n{e}")
+}
+
+/// Puts the files and the staging area back as they were when `stash` was saved, after git
+/// failed to clean them. Files that did not change are not written, so one that is in use is no
+/// problem. Returns whether everything is as it was.
+fn restore_stashed(repo: &Path, stash: &str) -> Result<bool> {
+    let changed = |filter: &str| out(repo, &["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", filter, "HEAD", stash, "--"]);
+    for p in changed("--diff-filter=D")?.split('\0').filter(|p| !p.is_empty()) {
+        let _ = fs::remove_file(safe_join(repo, p)?);
+    }
+    {
+        let index = TempIndex::new(repo)?;
+        index.git(&["read-tree", stash], None)?;
+        // fails when there are files that differ: they are the ones to write
+        index.run(&["update-index", "-q", "--refresh"], None)?;
+        index.git(&["checkout-index", "-f", "-z", "--stdin"], Some(changed("--diff-filter=d")?.as_bytes()))?;
+    }
+    let untracked = format!("{stash}^3");
+    if run(repo, &["rev-parse", "-q", "--verify", &untracked], &Opts::default())?.ok() {
+        let index = TempIndex::new(repo)?;
+        index.git(&["read-tree", &untracked], None)?;
+        index.run(&["update-index", "-q", "--refresh"], None)?;
+        index.git(&["checkout-index", "-f", "-a"], None)?;
+    }
+    git(repo, &["read-tree", "--reset", &format!("{stash}^2")], &Opts::default())?;
+    // the proof: saving them again gives the same
+    let again = out(repo, &["stash", "create"])?;
+    let trees = |rev: &str, index: &str| out(repo, &["rev-parse", &format!("{rev}^{{tree}}"), &format!("{index}^{{tree}}")]);
+    let now = match again.trim() {
+        "" => trees("HEAD", "HEAD")?,
+        h => trees(h, &format!("{h}^2"))?,
+    };
+    Ok(now == trees(stash, &format!("{stash}^2"))?)
 }
 
 pub fn stash_apply(repo: &Path, reference: &str, pop: bool) -> Result<OpResult> {

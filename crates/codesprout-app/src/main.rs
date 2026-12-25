@@ -53,7 +53,7 @@ fn main() {
         viewport = viewport.with_icon(i);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    if let Err(e) = eframe::run_native("CodeSprout", options, Box::new(|cc| Ok(Box::new(app::App::new(cc))))) {
+    if let Err(e) = eframe::run_native("CodeSprout", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, store))))) {
         eprintln!("No se pudo iniciar CodeSprout: {e}");
     }
 }

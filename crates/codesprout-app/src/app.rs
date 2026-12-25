@@ -14,7 +14,7 @@ use crate::bus::{Bus, BusSender};
 use crate::dialogs::Dialog;
 use crate::icons::{self, Icon};
 use crate::repo_state::{RepoTab, View, WORKTREE};
-use crate::store::{RepoEntry, Store, ThemePref};
+use crate::store::{RepoEntry, Saved, Store, ThemePref};
 use crate::theme;
 use crate::widgets;
 
@@ -98,6 +98,13 @@ pub struct App {
     /// Relative size of each pane.
     pub split_weights: Vec<f32>,
     dirty_since: Option<Instant>,
+    /// Last change of a commit message that is not saved yet.
+    draft_since: Option<Instant>,
+    /// Since when the settings cannot be saved because another window has them, and whether the
+    /// user knows.
+    other_window: Option<(Instant, bool)>,
+    /// Whether the pane being drawn is the one with the focus (always, without a split screen).
+    pub pane_focused: bool,
     was_focused: bool,
     applied_dark: Option<bool>,
     pub focus_search: bool,
@@ -105,9 +112,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, store: Store) -> Self {
         theme::install_fonts(&cc.egui_ctx);
-        let store = Store::load();
         codesprout_core::credentials::set_accounts(&store.accounts);
         let mut app = App {
             store,
@@ -131,6 +137,9 @@ impl App {
             split_vertical: false,
             split_weights: Vec::new(),
             dirty_since: None,
+            draft_since: None,
+            other_window: None,
+            pane_focused: true,
             was_focused: true,
             applied_dark: None,
             focus_search: false,
@@ -138,7 +147,10 @@ impl App {
         };
         let tabs = app.store.tabs.clone();
         for t in &tabs {
-            app.tabs.push(RepoTab::new(PathBuf::from(t)));
+            app.add_tab(PathBuf::from(t));
+        }
+        if let Some(msg) = app.store.notice.take() {
+            app.error_dialog("Ajustes de CodeSprout", &msg);
         }
         let active = app.store.active.clone();
         app.active = active.and_then(|a| app.tabs.iter().position(|t| t.key == a));
@@ -222,12 +234,35 @@ impl App {
         self.store.active = self.active.and_then(|i| self.tabs.get(i)).map(|t| t.key.clone());
         self.store.split = self.split.clone();
         self.store.split_vertical = self.split_vertical;
+        for t in &self.tabs {
+            match t.draft() {
+                Some(m) => self.store.drafts.insert(t.key.clone(), m.to_string()),
+                None => self.store.drafts.remove(&t.key),
+            };
+        }
     }
 
     pub fn save_now(&mut self) {
         self.sync_store();
-        self.store.save();
         self.dirty_since = None;
+        self.draft_since = None;
+        if self.store.save() != Saved::OtherWindow {
+            self.other_window = None;
+            return;
+        }
+        // it may be closing, as when the app restarts to update: try again, and tell if it goes on
+        self.dirty_since = Some(Instant::now() + Duration::from_secs(2));
+        let (since, told) = self.other_window.unwrap_or((Instant::now(), false));
+        let tell = !told && since.elapsed() > Duration::from_secs(5);
+        self.other_window = Some((since, told || tell));
+        if tell {
+            self.toast("Hay otra ventana de CodeSprout abierta. Mientras lo esté, los ajustes, las pestañas y los borradores de esta no se guardarán.", ToastKind::Warn);
+        }
+    }
+
+    /// A commit message has changed: it is saved after a pause, not on every key.
+    pub fn draft_changed(&mut self) {
+        self.draft_since = Some(Instant::now());
     }
 
     // ---------------------------------------------------------------- notifications
@@ -256,6 +291,13 @@ impl App {
     }
 
     // ---------------------------------------------------------------- tabs
+
+    /// Adds a tab at the end, with the commit message that was left half written.
+    fn add_tab(&mut self, path: PathBuf) {
+        let mut t = RepoTab::new(path);
+        t.message = self.store.drafts.get(&t.key).cloned().unwrap_or_default();
+        self.tabs.push(t);
+    }
 
     pub fn tab(&self) -> Option<&RepoTab> {
         self.active.and_then(|i| self.tabs.get(i))
@@ -422,7 +464,7 @@ impl App {
         let idx = match self.tabs.iter().position(|t| same_path(&t.key, &key)) {
             Some(i) => i,
             None => {
-                self.tabs.push(RepoTab::new(p));
+                self.add_tab(p);
                 self.tabs.len() - 1
             }
         };
@@ -433,6 +475,8 @@ impl App {
         if idx >= self.tabs.len() {
             return;
         }
+        // keeps its half-written commit message
+        self.sync_store();
         let closed = self.tabs.remove(idx).key;
         let was_split = self.split.contains(&closed);
         self.split.retain(|k| *k != closed);
@@ -462,6 +506,7 @@ impl App {
         if let Some(i) = self.tabs.iter().position(|t| t.key == path) {
             self.close_tab(i);
         }
+        self.store.drafts.remove(path);
         self.persist();
     }
 
@@ -680,6 +725,9 @@ impl App {
                     t.merge_prefill = Some(status.merge_msg.clone());
                     t.merge_prefilled = true;
                 }
+                if t.amend && t.amend_at.as_ref() != Some(&(status.branch.clone(), status.oid.clone())) {
+                    t.stop_amending();
+                }
                 t.status = Some(status);
                 t.refs = Some(refs);
                 t.flow = flow;
@@ -887,13 +935,20 @@ impl App {
         } else if self.dirty_since.is_some() {
             ctx.request_repaint_after(Duration::from_millis(650));
         }
+        let pause = Duration::from_secs(2);
+        if self.draft_since.is_some_and(|d| d.elapsed() >= pause) {
+            self.save_now();
+        } else if self.draft_since.is_some() {
+            ctx.request_repaint_after(pause);
+        }
         self.toasts.retain(|t| t.until.is_none_or(|u| u > now));
         if let Some(t) = self.toasts.iter().filter_map(|t| t.until).min() {
             ctx.request_repaint_after(t.saturating_duration_since(now));
         }
         // folders dropped on the window
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if let Some(p) = dropped.into_iter().next() {
+        // not with a dialog open: it is about the active repository, which would change under it
+        if let Some(p) = dropped.into_iter().next().filter(|_| self.dialogs.is_empty()) {
             self.open_repo(p);
         }
     }

@@ -40,11 +40,20 @@ impl eframe::App for Prompt {
     }
 }
 
+/// Whether the answer has to be hidden: everything except the user name and SSH's yes/no question
+/// about unknown host keys. Paths and URLs in the prompt can have any text, so only its beginning
+/// tells what is being asked.
+fn is_secret(prompt: &str) -> bool {
+    let p = prompt.trim_start().to_lowercase();
+    // the word alone: SSH asks for "usuario@servidor's password"
+    let user = p.strip_prefix("username").or(p.strip_prefix("usuario")).is_some_and(|rest| rest.starts_with([' ', ':']));
+    let host_key = p.contains("(yes/no") && !p.starts_with("enter passphrase") && !p.contains("password");
+    !(user || host_key || p.starts_with("please type 'yes'"))
+}
+
 /// Returns the process exit code.
 pub fn run(prompt: String) -> i32 {
-    let lower = prompt.to_lowercase();
-    // SSH asks to confirm unknown host keys with a yes/no question
-    let secret = !(lower.contains("username") || lower.contains("usuario") || lower.contains("(yes/no"));
+    let secret = is_secret(&prompt);
     let answer = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let out = answer.clone();
     let options = eframe::NativeOptions {
@@ -81,6 +90,32 @@ impl eframe::App for Guard {
         self.inner.update(ctx, frame);
         if self.inner.done {
             *self.out.lock().unwrap() = self.inner.answer.clone();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_secret;
+
+    #[test]
+    fn hides_everything_but_names_and_questions() {
+        for p in [
+            "Password for 'https://usuario@github.com': ",
+            "Password for 'https://username@example.com': ",
+            r"Enter passphrase for key 'C:\Users\Usuario\.ssh\id_ed25519': ",
+            "usuario@servidor's password: ",
+            "Enter PIN for authenticator: ",
+            "",
+        ] {
+            assert!(is_secret(p), "{p}");
+        }
+        for p in [
+            "Username for 'https://github.com': ",
+            "The authenticity of host 'github.com (140.82.121.4)' can't be established.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ",
+            "Please type 'yes', 'no' or the fingerprint: ",
+        ] {
+            assert!(!is_secret(p), "{p}");
         }
     }
 }

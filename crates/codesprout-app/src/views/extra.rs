@@ -443,11 +443,14 @@ pub fn submodules(ui: &mut egui::Ui, app: &mut App, idx: usize, defer: &mut Defe
                         if s.state != SubmoduleState::NotInitialized && ui.button("Desactivar").on_hover_text("git submodule deinit: vacía la carpeta pero lo mantiene registrado").clicked() {
                             let p = s.path.clone();
                             defer.push(Box::new(move |a| {
-                                let Some(root) = a.active_path() else { return };
-                                a.op("Desactivar submódulo", move || extras::submodule_deinit(&root, &p), |a, _| {
-                                    if let Some(k) = a.active_key() {
-                                        a.load_submodules(&k);
-                                    }
+                                let msg = format!("Se vaciará la carpeta «{p}», incluidos los archivos ignorados que tenga. El submódulo seguirá registrado y podrás volver a inicializarlo.");
+                                a.confirm("Desactivar submódulo", &msg, Some("Si tiene cambios sin confirmar no se tocará.".into()), "Desactivar", true, move |a| {
+                                    let Some(root) = a.active_path() else { return };
+                                    a.op("Desactivar submódulo", move || extras::submodule_deinit(&root, &p), |a, _| {
+                                        if let Some(k) = a.active_key() {
+                                            a.load_submodules(&k);
+                                        }
+                                    });
                                 });
                             }));
                         }

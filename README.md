@@ -34,7 +34,7 @@ La versión de Windows abre también los repositorios que viven dentro de WSL (`
 - Si Git en Linux no tiene `credential.helper`, se usa el Git Credential Manager de Windows solo para esa orden, así comparte las cuentas de Windows. Las contraseñas y frases de claves SSH las pide la ventana de CodeSprout.
 - Si la distribución no tiene Git, la app ofrece instalarlo (abre una consola que pide la contraseña de sudo).
 
-En local, el agente se compila aparte; sin él la app funciona igual, pero llamando a `wsl.exe` en cada orden, unas 30 veces más lento:
+En local, el agente se compila aparte; sin él la app funciona llamando a `wsl.exe` en cada orden, unas 30 veces más lento, y no puede usar la papelera de Linux, así que se niega a borrar archivos sin seguimiento:
 
 ```bash
 rustup target add x86_64-unknown-linux-musl
@@ -70,7 +70,7 @@ La app busca versiones nuevas en las [releases de GitHub](https://github.com/alo
 | Búsqueda | En todo el historial con Git: por mensaje, autor, contenido añadido o quitado (`-S`), diff por expresión regular (`-G`) o ruta |
 | Cambios | Preparar o quitar archivos, bloques o líneas sueltas; descartar (los archivos sin seguimiento van a la papelera); ignorar en `.gitignore`; multiselección y teclado |
 | Diff | Resaltado de palabras cambiadas, ignorar espacios, líneas de contexto, comparación visual de imágenes, herramienta de diff externa |
-| Commit | Contador de 72 caracteres, amend con aviso si ya está publicado, push al confirmar, firma GPG/SSH, plantilla `commit.template` |
+| Commit | Contador de 72 caracteres, el mensaje a medias se conserva al cerrar, amend con aviso si ya está publicado, push al confirmar, firma GPG/SSH, plantilla `commit.template` |
 | Historial de archivo y blame | Historial que sigue renombrados; blame por líneas, en la versión actual o en cualquier commit |
 | Rebase interactivo | Reordenar, cambiar mensajes, combinar (squash/fixup), parar para editar y eliminar commits, sin editor |
 | Ramas y operaciones | Ramas agrupadas en carpetas por prefijo (`feature/`, `hotfix/`…); crear (desde la rama activa o desde un commit elegido en una lista con filtro), renombrar, eliminar (local y remota), merge, rebase, cherry-pick (con o sin commit inmediato), revert, reset soft/mixed/hard, pull (merge o rebase), push (upstream, etiquetas, force-with-lease), fetch manual o automático |

@@ -70,7 +70,7 @@ fn options_bar(ui: &mut egui::Ui, m: &DiffModel, s: &mut Settings) -> bool {
         if !matches!(m.mode, DiffMode::Untracked | DiffMode::Conflict) {
             changed |= ui.checkbox(&mut s.ignore_whitespace, "Ignorar espacios").on_hover_text("Con esta opción no se puede preparar por líneas").changed();
             changed |= ui.checkbox(&mut s.word_diff, "Palabras").on_hover_text("Resaltar las palabras cambiadas dentro de cada línea").changed();
-            ui.label(widgets::small("Contexto"));
+            ui.label(widgets::small("Contexto")).on_hover_text("Líneas sin cambios alrededor de cada bloque. En «Cambios» se muestra al menos una, para poder preparar por bloques y líneas");
             let mut ctx = s.context_lines;
             if ui.add(egui::DragValue::new(&mut ctx).range(0..=50).speed(0.2)).changed() {
                 s.context_lines = ctx;
@@ -81,7 +81,7 @@ fn options_bar(ui: &mut egui::Ui, m: &DiffModel, s: &mut Settings) -> bool {
             ui.label(RichText::new("Diff truncado (archivo muy grande)").color(c.yellow).size(12.0));
         }
         if m.lossy {
-            ui.label(RichText::new("Contiene caracteres que no son UTF-8").color(c.yellow).size(12.0));
+            ui.label(RichText::new(if matches!(m.mode, DiffMode::Staged | DiffMode::Unstaged) { "No es UTF-8: solo se puede preparar el archivo entero" } else { "Contiene caracteres que no son UTF-8" }).color(c.yellow).size(12.0));
         }
         if m.partial && m.mode != DiffMode::Commit {
             ui.label(widgets::small("Clic en líneas para seleccionarlas · Mayús+clic: rango"));
