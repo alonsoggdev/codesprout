@@ -260,3 +260,16 @@ pub fn splitter_h(ui: &mut Ui, id: &str, rect: Rect, value: f32, min: f32, max: 
     }
     v.clamp(min, max.max(min))
 }
+
+/// Draggable splitter between two columns; returns the new width of the left one while it is
+/// being dragged.
+pub fn splitter_v(ui: &mut Ui, id: &str, rect: Rect, value: f32, min: f32, max: f32) -> Option<f32> {
+    let resp = ui.interact(rect, ui.id().with(id), Sense::drag());
+    let c = theme::p();
+    ui.painter().rect_filled(rect, 0.0, c.border);
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        ui.painter().rect_filled(rect, 0.0, theme::with_alpha(c.accent, 90));
+    }
+    resp.dragged().then(|| (value + resp.drag_delta().x).clamp(min, max.max(min)))
+}

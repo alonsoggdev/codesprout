@@ -348,6 +348,43 @@ fn branch_name_field(ui: &mut egui::Ui, name: &mut String, hint: &str) -> egui::
     r
 }
 
+/// Puts the keyboard in the main text field of a dialog when it opens, so the user can type right
+/// away. From then on the focus is the user's: it is not taken back.
+#[derive(Default)]
+pub struct FieldFocus {
+    /// The dialog on top, by the id of its modal.
+    dialog: Option<egui::Id>,
+    /// Its field has not got the focus yet. Asking once is not enough: egui takes the focus away
+    /// from a field while it measures a new modal and while there is another one (a notice) above.
+    pending: bool,
+}
+
+impl FieldFocus {
+    fn opened(&mut self, dialog: egui::Id) {
+        if self.dialog != Some(dialog) {
+            *self = FieldFocus { dialog: Some(dialog), pending: true };
+        }
+    }
+
+    fn closed(&mut self) {
+        *self = FieldFocus::default();
+    }
+
+    /// To be called on every frame with the field that has to be filled in.
+    fn give(&mut self, field: &egui::Response) {
+        if self.pending {
+            if field.has_focus() {
+                self.pending = false;
+            } else {
+                field.request_focus();
+                // a notice can go away by itself, with no input that makes egui draw again; not on
+                // every frame, because it can also stay there until the user closes it
+                field.ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
+
 impl App {
     /// Asks before running `action`, which is about the repository that is active now: if it is
     /// another one when the user accepts, nothing is done.
@@ -377,6 +414,7 @@ impl App {
         // Each kind of dialog gets its own id: egui remembers a modal's size, and a small dialog
         // must not open with the size of a big one shown before it.
         let id = egui::Id::new(("dialog", below, std::mem::discriminant(&d)));
+        self.field_focus.opened(id);
         // A dialog taller than the window scrolls instead of going off screen
         let max_height = (ctx.screen_rect().height() - 120.0).max(200.0);
         egui::Modal::new(id).frame(egui::Frame::popup(&ctx.style()).inner_margin(20)).show(ctx, |ui| {
@@ -392,8 +430,9 @@ impl App {
         if esc && !matches!(d, Dialog::Accounts { pending: Some(_), .. }) && !(matches!(d, Dialog::Update { .. }) && self.update.installing.is_some()) {
             out = Out::Close;
         }
-        if let Out::Keep = out {
-            self.dialogs.insert(below, d);
+        match out {
+            Out::Keep => self.dialogs.insert(below, d),
+            Out::Close => self.field_focus.closed(),
         }
     }
 
@@ -430,7 +469,7 @@ impl App {
                 widgets::error_box(ui, msg);
                 ui.label("Git necesita tu nombre y tu email para firmar los commits.");
                 field_label(ui, "Nombre");
-                text_field(ui, name, "Tu nombre");
+                self.field_focus.give(&text_field(ui, name, "Tu nombre"));
                 field_label(ui, "Email");
                 text_field(ui, email, "tu@email.com");
                 check(ui, global, "Usar en todos los repositorios (global)");
@@ -517,7 +556,7 @@ impl App {
                 ui.heading("Guardar cambios en stash");
                 ui.label("Guarda temporalmente tus cambios y deja el directorio de trabajo limpio.");
                 field_label(ui, "Mensaje");
-                text_field(ui, msg, "Descripción (opcional)");
+                self.field_focus.give(&text_field(ui, msg, "Descripción (opcional)"));
                 check(ui, untracked, "Incluir archivos sin seguimiento");
                 check(ui, keep_index, "Mantener los cambios preparados en el índice");
                 let (cancel, ok) = buttons(ui, "Guardar stash", false, !busy);
@@ -537,7 +576,7 @@ impl App {
                     ui.label(widgets::small("Ya existe una rama local con ese nombre que no sigue a esta rama remota."));
                 }
                 field_label(ui, "Nombre de la rama local");
-                branch_name_field(ui, name, "");
+                self.field_focus.give(&branch_name_field(ui, name, ""));
                 err(ui, error);
                 let (cancel, ok) = buttons(ui, "Crear y cambiar", false, !busy);
                 if cancel {
@@ -625,7 +664,7 @@ impl App {
             Dialog::RenameBranch { old, new, error } => {
                 ui.heading("Renombrar rama");
                 field_label(ui, "Nuevo nombre");
-                branch_name_field(ui, new, "");
+                self.field_focus.give(&branch_name_field(ui, new, ""));
                 err(ui, error);
                 let (cancel, ok) = buttons(ui, "Renombrar", false, !busy);
                 if cancel {
@@ -734,7 +773,7 @@ impl App {
             Dialog::Tag { hash, name, msg, push, remote, remotes, sign, error } => {
                 ui.heading("Nueva etiqueta");
                 field_label(ui, "Nombre");
-                text_field(ui, name, "v1.0.0");
+                self.field_focus.give(&text_field(ui, name, "v1.0.0"));
                 ui.label(widgets::small(format!("En el commit {}", &hash[..8.min(hash.len())])));
                 field_label(ui, "Mensaje");
                 ui.add(egui::TextEdit::multiline(msg).hint_text("Opcional: si escribes un mensaje se crea una etiqueta anotada").desired_rows(3).desired_width(f32::INFINITY));
@@ -1019,9 +1058,12 @@ impl App {
             Dialog::AddRemote { name, url, error } => {
                 ui.heading("Añadir remoto");
                 field_label(ui, "Nombre");
-                text_field(ui, name, "origin");
+                // the first remote comes with its name filled in: only the URL is missing
+                let named = !name.is_empty();
+                let name_field = text_field(ui, name, "origin");
                 field_label(ui, "URL");
-                text_field(ui, url, "https://github.com/usuario/repo.git");
+                let url_field = text_field(ui, url, "https://github.com/usuario/repo.git");
+                self.field_focus.give(if named { &url_field } else { &name_field });
                 err(ui, error);
                 let (cancel, ok) = buttons(ui, "Añadir", false, !busy);
                 if cancel {
@@ -1041,7 +1083,7 @@ impl App {
             Dialog::EditRemote { name, new_name, url, old_url, error } => {
                 ui.heading("Editar remoto");
                 field_label(ui, "Nombre");
-                text_field(ui, new_name, "origin");
+                self.field_focus.give(&text_field(ui, new_name, "origin"));
                 field_label(ui, "URL");
                 text_field(ui, url, "");
                 err(ui, error);
@@ -1129,6 +1171,7 @@ impl App {
                 }
                 field_label(ui, "URL del repositorio");
                 let r = text_field(ui, url, "https://github.com/usuario/proyecto.git");
+                self.field_focus.give(&r);
                 if (r.changed() || !*touched) && !*touched {
                     let u = url.trim().trim_end_matches('/').trim_end_matches(".git");
                     *name = u.rsplit(['/', '\\', ':']).next().unwrap_or("").to_string();
@@ -1278,7 +1321,7 @@ impl App {
                     field_label(&mut cols[0], "Rama de producción");
                     widgets::combo(&mut cols[0], "flow-master", &mut cfg.master, branches);
                     field_label(&mut cols[1], "Rama de desarrollo");
-                    text_field(&mut cols[1], &mut cfg.develop, "develop");
+                    self.field_focus.give(&text_field(&mut cols[1], &mut cfg.develop, "develop"));
                 });
                 ui.columns(3, |cols| {
                     field_label(&mut cols[0], "Prefijo features");
@@ -1320,7 +1363,7 @@ impl App {
                         ui.add_space(4.0);
                         if *kind != FlowKind::Feature {
                             field_label(ui, "Mensaje de la etiqueta");
-                            text_field(ui, tag_msg, "Opcional");
+                            self.field_focus.give(&text_field(ui, tag_msg, "Opcional"));
                         }
                         check(ui, keep, "Conservar la rama después de finalizar");
                         err(ui, error);
@@ -1343,7 +1386,9 @@ impl App {
                         ui.label(RichText::new(format!("Empezar {} nueva", kind.label().to_lowercase())).strong());
                         ui.label(widgets::small(format!("Se crea {prefix}<nombre> desde {base}.")));
                         ui.horizontal(|ui| {
-                            if ui.add(egui::TextEdit::singleline(name).hint_text(if *kind == FlowKind::Feature { "nombre" } else { "versión, p. ej. 1.2.0" }).desired_width(260.0)).changed() {
+                            let field = ui.add(egui::TextEdit::singleline(name).hint_text(if *kind == FlowKind::Feature { "nombre" } else { "versión, p. ej. 1.2.0" }).desired_width(260.0));
+                            self.field_focus.give(&field);
+                            if field.changed() {
                                 *name = git::branch_name_input(name);
                             }
                             start = widgets::primary_button(ui, "Empezar", !busy && !git::branch_name(name).is_empty()).clicked();
@@ -1427,7 +1472,7 @@ impl App {
                     widgets::combo(&mut cols[1], "pr-target", target, targets);
                 });
                 field_label(ui, "Título");
-                text_field(ui, title, "");
+                self.field_focus.give(&text_field(ui, title, ""));
                 field_label(ui, "Descripción");
                 ui.add(egui::TextEdit::multiline(body).desired_rows(5).desired_width(f32::INFINITY));
                 check(ui, draft, "Crear como borrador");
@@ -1476,7 +1521,7 @@ impl App {
             Dialog::LfsTrack { pattern, error } => {
                 ui.heading("Seguir archivos con LFS");
                 ui.label("Los archivos que coincidan se guardarán con Git LFS (se añade a .gitattributes).");
-                text_field(ui, pattern, "*.psd");
+                self.field_focus.give(&text_field(ui, pattern, "*.psd"));
                 err(ui, error);
                 let (cancel, ok) = buttons(ui, "Añadir", false, !busy);
                 if cancel {
@@ -1496,7 +1541,7 @@ impl App {
             Dialog::SubmoduleAdd { url, path: sub, error } => {
                 ui.heading("Añadir submódulo");
                 field_label(ui, "URL");
-                text_field(ui, url, "https://github.com/usuario/libreria.git");
+                self.field_focus.give(&text_field(ui, url, "https://github.com/usuario/libreria.git"));
                 field_label(ui, "Carpeta dentro del repositorio");
                 text_field(ui, sub, "vendor/libreria");
                 err(ui, error);
@@ -1519,16 +1564,20 @@ impl App {
                 ui.heading("Nuevo worktree");
                 ui.label("Un worktree es otra carpeta con otra rama del mismo repositorio, para trabajar en paralelo.");
                 field_label(ui, "Carpeta");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(wt).desired_width(ui.available_width() - 100.0));
+                // it opens with a folder suggested: only the branch is missing
+                let suggested = !wt.is_empty();
+                let folder_field = ui.horizontal(|ui| {
+                    let field = ui.add(egui::TextEdit::singleline(wt).desired_width(ui.available_width() - 100.0));
                     if ui.button("Examinar…").clicked() {
                         if let Some(d) = pick_folder("Carpeta del worktree") {
                             *wt = d.to_string_lossy().into_owned();
                         }
                     }
+                    field
                 });
                 field_label(ui, "Rama");
-                text_field(ui, branch, "");
+                let branch_field = text_field(ui, branch, "");
+                self.field_focus.give(if suggested { &branch_field } else { &folder_field.inner });
                 check(ui, new_branch, "Crear la rama nueva");
                 err(ui, error);
                 let (cancel, ok) = buttons(ui, "Crear", false, !busy);
@@ -2178,5 +2227,171 @@ impl App {
             draft: false,
             error: None,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use eframe::egui::{Event, Id};
+
+    /// The real app without a window. `_new_kittest` is not part of eframe's documented API: it
+    /// can change when updating it. The settings are only saved by `update`, which is not called.
+    fn app(ctx: &egui::Context) -> App {
+        App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), Store::default())
+    }
+
+    /// Returns when egui wants to draw again.
+    fn frame(app: &mut App, ctx: &egui::Context, notice: bool, events: Vec<Event>) -> std::time::Duration {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            app.show_dialogs(ctx);
+            if notice {
+                egui::Modal::new(Id::new("notice")).show(ctx, |ui| ui.label("Hecho"));
+            }
+        });
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    }
+
+    fn text(s: &str) -> Vec<Event> {
+        vec![Event::Text(s.into())]
+    }
+
+    fn key(key: Key) -> Vec<Event> {
+        vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]
+    }
+
+    fn add_remote(name: &str) -> Dialog {
+        Dialog::AddRemote { name: name.into(), url: String::new(), error: None }
+    }
+
+    fn remote_fields(app: &App) -> (&str, &str) {
+        match &app.dialogs[0] {
+            Dialog::AddRemote { name, url, .. } => (name, url),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn dialogs_open_ready_to_type() {
+        let s = String::new;
+        let branch = || String::from("rama");
+        let flow = |kind, current: Option<&str>| Dialog::Flow {
+            cfg: FlowConfig::default(),
+            kind,
+            current: current.map(String::from),
+            name: s(),
+            keep: false,
+            tag_msg: s(),
+            pending: PendingChanges::Carry,
+            error: None,
+        };
+        let worktree = |path: &str| Dialog::WorktreeAdd { path: path.into(), branch: s(), new_branch: true, error: None };
+        // each dialog with the field that has to get what is typed
+        macro_rules! case {
+            ($dialog:expr, $variant:ident, $field:ident $(. $sub:ident)?) => {
+                ($dialog, (|d| match d {
+                    Dialog::$variant { $field, .. } => &$field$(.$sub)?,
+                    _ => unreachable!(),
+                }) as fn(&Dialog) -> &String)
+            };
+        }
+        let cases = [
+            case!(Dialog::identity_needed("falta"), IdentityNeeded, name),
+            case!(Dialog::stash(), Stash, msg),
+            case!(Dialog::checkout_remote("origin/rama".into(), branch(), false), CheckoutRemote, name),
+            case!(Dialog::NewBranch { name: s(), from_commit: false, picker: CommitPicker { hash: None, filter: s(), reveal: true }, checkout: true, error: None }, NewBranch, name),
+            case!(Dialog::RenameBranch { old: branch(), new: branch(), error: None }, RenameBranch, new),
+            case!(Dialog::Tag { hash: "0".repeat(40), name: s(), msg: s(), push: false, remote: s(), remotes: vec![], sign: false, error: None }, Tag, name),
+            case!(add_remote(""), AddRemote, name),
+            case!(add_remote("origin"), AddRemote, url),
+            case!(Dialog::EditRemote { name: "origin".into(), new_name: "origin".into(), url: s(), old_url: s(), error: None }, EditRemote, new_name),
+            case!(Dialog::Clone { url: s(), parent: s(), name: s(), touched: false, provider: None, repos: None, loading: false, filter: s(), use_ssh: false, error: None }, Clone, url),
+            case!(Dialog::FlowInit { cfg: FlowConfig::default(), branches: vec![branch()], error: None }, FlowInit, cfg.develop),
+            case!(flow(FlowKind::Feature, None), Flow, name),
+            case!(flow(FlowKind::Release, Some("1.0")), Flow, tag_msg),
+            case!(
+                Dialog::CreatePr { remote: RemoteRef::parse("https://github.com/usuario/repo.git"), title: branch(), body: s(), source: branch(), target: s(), locals: vec![], targets: vec![], draft: false, error: None },
+                CreatePr,
+                title
+            ),
+            case!(Dialog::LfsTrack { pattern: s(), error: None }, LfsTrack, pattern),
+            case!(Dialog::SubmoduleAdd { url: s(), path: s(), error: None }, SubmoduleAdd, url),
+            case!(worktree(""), WorktreeAdd, path),
+            case!(worktree("C:/repo-2"), WorktreeAdd, branch),
+        ];
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        for (i, (dialog, field)) in cases.into_iter().enumerate() {
+            let expected = format!("{}x", field(&dialog));
+            app.dialogs.push(dialog);
+            frame(&mut app, &ctx, false, vec![]);
+            frame(&mut app, &ctx, false, text("x"));
+            assert_eq!(field(&app.dialogs[0]), &expected, "case {i}");
+            frame(&mut app, &ctx, false, key(Key::Escape));
+            assert!(app.dialogs.is_empty(), "case {i}");
+        }
+    }
+
+    #[test]
+    fn the_focus_is_not_taken_back_from_the_user() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        app.dialogs.push(add_remote(""));
+        frame(&mut app, &ctx, false, vec![]);
+        frame(&mut app, &ctx, false, text("a"));
+        frame(&mut app, &ctx, false, key(Key::Tab));
+        frame(&mut app, &ctx, false, text("b"));
+        assert_eq!(remote_fields(&app), ("a", "b"));
+        // nor when the user leaves the fields
+        ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap()));
+        frame(&mut app, &ctx, false, vec![]);
+        frame(&mut app, &ctx, false, text("c"));
+        assert_eq!(remote_fields(&app), ("a", "b"));
+    }
+
+    #[test]
+    fn a_dialog_under_a_notice_gets_the_focus_when_it_closes() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        app.dialogs.push(add_remote(""));
+        for _ in 0..4 {
+            frame(&mut app, &ctx, true, text("a"));
+        }
+        assert_eq!(remote_fields(&app), ("", ""));
+        // the modals finish fading in
+        for _ in 0..30 {
+            frame(&mut app, &ctx, true, vec![]);
+        }
+        let waiting = frame(&mut app, &ctx, true, vec![]);
+        assert!(!waiting.is_zero(), "draws all the time while the notice is there");
+        let closed = frame(&mut app, &ctx, false, vec![]);
+        assert!(closed.as_millis() <= 100, "the cursor does not show up until the user does something");
+        frame(&mut app, &ctx, false, text("b"));
+        assert_eq!(remote_fields(&app), ("b", ""));
+    }
+
+    #[test]
+    fn a_dialog_gets_the_focus_back_when_the_one_above_closes() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        app.dialogs.push(add_remote(""));
+        frame(&mut app, &ctx, false, vec![]);
+        frame(&mut app, &ctx, false, text("a"));
+        app.dialogs.push(Dialog::error("Error", "algo ha fallado"));
+        frame(&mut app, &ctx, false, vec![]);
+        frame(&mut app, &ctx, false, text("b"));
+        frame(&mut app, &ctx, false, key(Key::Escape));
+        assert_eq!(app.dialogs.len(), 1);
+        frame(&mut app, &ctx, false, vec![]);
+        frame(&mut app, &ctx, false, vec![]);
+        frame(&mut app, &ctx, false, text("c"));
+        // the name is already there, so now it is the URL that is missing
+        assert_eq!(remote_fields(&app), ("a", "c"));
     }
 }

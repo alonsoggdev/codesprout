@@ -66,6 +66,9 @@ pub struct Settings {
     pub word_diff: bool,
     pub sidebar_width: f32,
     pub detail_height: f32,
+    /// Width of the commit's message and files, next to the diff. None: in proportion to the
+    /// window, until the user drags the splitter.
+    pub detail_width: Option<f32>,
     pub changes_width: f32,
     pub collapsed: HashMap<String, bool>,
     pub custom_actions: Vec<CustomAction>,
@@ -92,6 +95,7 @@ impl Default for Settings {
             word_diff: true,
             sidebar_width: 250.0,
             detail_height: 330.0,
+            detail_width: None,
             changes_width: 380.0,
             collapsed: HashMap::new(),
             custom_actions: vec![],

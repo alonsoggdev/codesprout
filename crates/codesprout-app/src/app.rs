@@ -11,7 +11,7 @@ use codesprout_core::{repo as git, wsl, OpHandle, RepoState};
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Key, Layout, Rect, RichText, Sense, Stroke};
 
 use crate::bus::{Bus, BusSender};
-use crate::dialogs::Dialog;
+use crate::dialogs::{Dialog, FieldFocus};
 use crate::icons::{self, Icon};
 use crate::repo_state::{RepoTab, View, WORKTREE};
 use crate::store::{RepoEntry, Saved, Store, ThemePref};
@@ -78,6 +78,7 @@ pub struct App {
     pub busy: Option<String>,
     pub working: Option<Working>,
     pub dialogs: Vec<Dialog>,
+    pub field_focus: FieldFocus,
     pub toasts: Vec<Toast>,
     pub progress: Option<Progress>,
     pub git_version: Option<String>,
@@ -123,6 +124,7 @@ impl App {
             busy: None,
             working: None,
             dialogs: vec![],
+            field_focus: FieldFocus::default(),
             toasts: vec![],
             progress: None,
             git_version: None,
