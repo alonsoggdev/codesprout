@@ -128,74 +128,94 @@ pub fn number_hunk(h: &Hunk) -> Vec<NumberedLine> {
         .collect()
 }
 
+/// A line of a patch being built: the sides it belongs to and the marker that follows it in the
+/// diff when it is the last one of a file without a final newline.
+struct PatchLine {
+    old: bool,
+    new: bool,
+    text: String,
+    no_eol: Option<String>,
+}
+
 /// Builds a patch containing one hunk, optionally restricted to the selected line indexes.
 /// `reverse = false`: applied forward (stage). Unselected `-` become context, unselected `+` are dropped.
 /// `reverse = true`: applied with `--reverse` (unstage / discard). Unselected `+` become context,
 /// unselected `-` are dropped. Returns `None` when nothing would change.
 pub fn build_patch(file: &FileDiff, hunk: &Hunk, selected: Option<&HashSet<usize>>, reverse: bool) -> Option<String> {
-    let mut body: Vec<String> = Vec::new();
-    let (mut old_count, mut new_count, mut changes) = (0u32, 0u32, 0u32);
+    let mut lines: Vec<PatchLine> = Vec::new();
     let mut last_kept = false;
     for (i, line) in hunk.lines.iter().enumerate() {
         let sel = selected.map_or(true, |s| s.contains(&i));
-        match line.as_bytes().first() {
-            Some(b'-') => {
-                if sel {
-                    body.push(line.clone());
-                    old_count += 1;
-                    changes += 1;
-                    last_kept = true;
-                } else if !reverse {
-                    body.push(format!(" {}", &line[1..]));
-                    old_count += 1;
-                    new_count += 1;
-                    last_kept = true;
-                } else {
-                    last_kept = false;
-                }
-            }
-            Some(b'+') => {
-                if sel {
-                    body.push(line.clone());
-                    new_count += 1;
-                    changes += 1;
-                    last_kept = true;
-                } else if reverse {
-                    body.push(format!(" {}", &line[1..]));
-                    old_count += 1;
-                    new_count += 1;
-                    last_kept = true;
-                } else {
-                    last_kept = false;
-                }
-            }
+        let (old, new) = match line.as_bytes().first() {
+            Some(b'-') => (sel || !reverse, !sel && !reverse),
+            Some(b'+') => (!sel && reverse, sel || reverse),
             Some(b'\\') => {
-                if last_kept {
-                    body.push(line.clone());
+                if let Some(l) = lines.last_mut().filter(|_| last_kept) {
+                    l.no_eol = Some(line.clone());
                 }
+                continue;
             }
-            _ => {
-                body.push(line.clone());
-                old_count += 1;
-                new_count += 1;
-                last_kept = true;
-            }
+            _ => (true, true),
+        };
+        last_kept = old || new;
+        if last_kept {
+            lines.push(PatchLine { old, new, text: line.get(1..).unwrap_or("").to_string(), no_eol: None });
         }
     }
-    if changes == 0 {
+    if lines.iter().all(|l| l.old && l.new) {
         return None;
     }
+    // only the last line of a side can go without a newline. A line that was the last one and now
+    // has others after it needs its newline, or git would join it with the next one
+    let last_old = lines.iter().rposition(|l| l.old);
+    let last_new = lines.iter().rposition(|l| l.new);
+    let mut body: Vec<String> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let mark_old = l.no_eol.as_ref().filter(|_| l.old && Some(i) == last_old);
+        let mark_new = l.no_eol.as_ref().filter(|_| l.new && Some(i) == last_new);
+        if l.old && l.new && mark_old.is_some() == mark_new.is_some() {
+            body.push(format!(" {}", l.text));
+            body.extend(mark_old.cloned());
+            continue;
+        }
+        if l.old {
+            body.push(format!("-{}", l.text));
+            body.extend(mark_old.cloned());
+        }
+        if l.new {
+            body.push(format!("+{}", l.text));
+            body.extend(mark_new.cloned());
+        }
+    }
+    let old_count = lines.iter().filter(|l| l.old).count();
+    let new_count = lines.iter().filter(|l| l.new).count();
+    // The patch is applied without the other hunks of the file, so both sides start where the hunk
+    // is in the content it is applied to. Git searches from the start of the resulting side: with
+    // the original number, shifted by those other hunks, it could pick an identical block instead.
+    // An empty side is numbered by the line before it.
+    let (start, count) = if reverse { (hunk.new_start, hunk.new_count) } else { (hunk.old_start, hunk.old_count) };
+    let first = if count == 0 { start + 1 } else { start };
+    let at = |n: usize| if n == 0 { first.saturating_sub(1) } else { first };
     let ctx = if hunk.context.is_empty() { String::new() } else { format!(" {}", hunk.context) };
-    let header = format!("@@ -{},{} +{},{} @@{}", hunk.old_start, old_count, hunk.new_start, new_count, ctx);
+    let header = format!("@@ -{},{} +{},{} @@{}", at(old_count), old_count, at(new_count), new_count, ctx);
     let mut all = file.header.clone();
     all.push(header);
     all.extend(body);
     Some(all.join("\n") + "\n")
 }
 
-/// Whether partial (hunk / line) operations are safe for this file.
+/// Whether partial (hunk / line) operations are safe for this file. They are not if the diff has
+/// text that is not UTF-8: the patch is built from the decoded lines, so it would write `U+FFFD`
+/// instead of the original bytes.
 pub fn can_partial(file: &FileDiff) -> bool {
-    !file.binary && !file.combined && !file.is_new && !file.is_deleted && !file.hunks.is_empty()
+    let decoded = |lines: &[String]| lines.iter().any(|l| l.contains('\u{FFFD}'));
+    !file.binary
+        && !file.combined
+        && !file.is_new
+        && !file.is_deleted
+        && !file.hunks.is_empty()
+        && !decoded(&file.header)
+        && !file.hunks.iter().any(|h| decoded(&h.lines))
 }
 
 /// Byte ranges that changed between an old and a new line (word granularity), used to

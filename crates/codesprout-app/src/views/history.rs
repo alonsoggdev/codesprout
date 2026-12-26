@@ -238,6 +238,14 @@ fn search_results(ui: &mut egui::Ui, app: &mut App, idx: usize, defer: &mut Defe
 
 // ---------------------------------------------------------------- detail panel
 
+/// Narrowest the commit's data and its diff can get.
+const DETAIL_MIN: f32 = 260.0;
+
+/// Width of the commit's data for a panel of width `total`: what the user chose, if it fits.
+fn detail_left_width(total: f32, chosen: Option<f32>) -> f32 {
+    chosen.unwrap_or_else(|| (total * 0.36).min(460.0)).clamp(DETAIL_MIN, (total - DETAIL_MIN).max(DETAIL_MIN))
+}
+
 pub fn detail(ui: &mut egui::Ui, app: &mut App, idx: usize, defer: &mut Defer) {
     let c = theme::p();
     let t = &app.tabs[idx];
@@ -260,11 +268,16 @@ pub fn detail(ui: &mut egui::Ui, app: &mut App, idx: usize, defer: &mut Defer) {
         return;
     };
     let rect = ui.available_rect_before_wrap();
-    let left_w = (rect.width() * 0.36).clamp(260.0, 460.0);
+    let left_w = detail_left_width(rect.width(), app.store.settings.detail_width);
     let left = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + left_w, rect.max.y));
-    let right = egui::Rect::from_min_max(egui::pos2(left.max.x + 1.0, rect.min.y), rect.max);
-    ui.painter().vline(left.max.x, rect.y_range(), egui::Stroke::new(1.0_f32, c.border));
+    let split = egui::Rect::from_min_max(egui::pos2(left.max.x, rect.min.y), egui::pos2(left.max.x + 4.0, rect.max.y));
+    let right = egui::Rect::from_min_max(egui::pos2(split.max.x, rect.min.y), rect.max);
     let stash = t.refs.as_ref().and_then(|r| r.stashes.iter().find(|s| s.hash == d.hash)).cloned();
+    // only what the user drags is saved: a narrow window must not change the width they chose
+    if let Some(w) = widgets::splitter_v(ui, "detail-columns", split, left_w, DETAIL_MIN, rect.width() - DETAIL_MIN) {
+        app.store.settings.detail_width = Some(w);
+        app.persist();
+    }
     let mut lu = ui.new_child(egui::UiBuilder::new().max_rect(left.shrink(10.0)));
     egui::ScrollArea::vertical().id_salt("detail-left").auto_shrink([false, false]).show(&mut lu, |ui| {
         if let Some(s) = &stash {
@@ -283,7 +296,8 @@ pub fn detail(ui: &mut egui::Ui, app: &mut App, idx: usize, defer: &mut Defer) {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&d.author).strong());
-                    ui.label(widgets::muted(format!("<{}>", d.email)));
+                    // cut, or it would push the scroll bar out of a narrow column
+                    ui.add(egui::Label::new(widgets::muted(format!("<{}>", d.email))).truncate());
                 });
                 ui.label(widgets::small(format!("{} · {}", widgets::rel_time(d.time), widgets::full_time(d.time))));
             });
@@ -351,7 +365,8 @@ pub fn detail(ui: &mut egui::Ui, app: &mut App, idx: usize, defer: &mut Defer) {
                     }
                 }));
             }
-            let (f, hash, base) = (f.clone(), d.hash.clone(), d.base.clone());
+            let (base, hash) = d.file_range(i);
+            let (f, hash, base) = (f.clone(), hash.to_string(), base.to_string());
             r.context_menu(|ui| commit_file_menu(ui, &f, &hash, &base, defer));
         }
     });
@@ -360,7 +375,7 @@ pub fn detail(ui: &mut egui::Ui, app: &mut App, idx: usize, defer: &mut Defer) {
     match &mut t.detail_diff {
         Some(m) => {
             let f = m.file.clone();
-            let (hash, base) = (d.hash.clone(), d.base.clone());
+            let (base, hash) = m.range.clone().unwrap_or_else(|| (d.base.clone(), d.hash.clone()));
             super::diff::header(&mut ru, &f.path, f.orig.as_deref(), |ui| {
                 if icons::button(ui, Icon::History, "Historial del archivo").clicked() {
                     let p = f.path.clone();
@@ -625,5 +640,111 @@ pub fn commit_file_menu(ui: &mut egui::Ui, f: &FileChange, hash: &str, base: &st
 pub fn back_to_history(ui: &mut egui::Ui, defer: &mut Defer) {
     if widgets::icon_text_button(ui, Icon::ChevronRight, "Volver al historial", true).clicked() {
         defer.push(Box::new(|a| a.set_view(View::History)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo_state::{DiffMode, DiffModel, RepoTab};
+    use crate::store::Store;
+    use codesprout_core::CommitDetails;
+    use egui::{CursorIcon, Event, PointerButton, Pos2};
+
+    /// The history view with a commit chosen, without a window. The settings are only saved by
+    /// `App::update`, which is not called.
+    struct Screen {
+        ctx: egui::Context,
+        app: App,
+        width: f32,
+    }
+
+    impl Screen {
+        fn new(width: f32) -> Self {
+            let ctx = egui::Context::default();
+            let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), Store::default());
+            let file = FileChange::new("src/main.rs", "M", None);
+            let mut t = RepoTab::new("repo".into());
+            t.detail = Some(CommitDetails {
+                hash: "7f2d7744".repeat(5),
+                parents: vec!["6354d819".repeat(5)],
+                author: "Nombre Apellido".into(),
+                email: "una.direccion.de.correo.bastante.larga@example.com".into(),
+                committer: "Nombre Apellido".into(),
+                message: "Resumen del commit\n\nUna descripción con texto de sobra para ocupar varias líneas en la columna de la izquierda.".into(),
+                files: vec![file.clone()],
+                ..Default::default()
+            });
+            let diff = "diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,3 @@\n uno\n+dos\n tres\n";
+            t.detail_diff = Some(DiffModel::from_diff("k".into(), file, DiffMode::Commit, diff, false, false));
+            app.tabs.push(t);
+            Screen { ctx, app, width }
+        }
+
+        fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(self.width, 760.0))),
+                events,
+                ..Default::default()
+            };
+            let ctx = self.ctx.clone();
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| show(ui, &mut self.app, 0, &mut Vec::new()));
+            })
+        }
+
+        /// Drags from one x to another, over the detail panel. Returns the cursor seen before pressing.
+        fn drag(&mut self, from: f32, to: f32) -> CursorIcon {
+            let at = |x| egui::pos2(x, 650.0);
+            let button = |x, pressed| Event::PointerButton { pos: at(x), button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            self.frame(vec![Event::PointerMoved(at(from))]);
+            let cursor = self.frame(vec![]).platform_output.cursor_icon;
+            self.frame(vec![button(from, true)]);
+            self.frame(vec![Event::PointerMoved(at(to))]);
+            self.frame(vec![button(to, false)]);
+            cursor
+        }
+
+        fn chosen(&self) -> Option<f32> {
+            self.app.store.settings.detail_width
+        }
+    }
+
+    #[test]
+    fn the_detail_columns_fit_in_any_width() {
+        // the same as always until the user drags the splitter
+        assert_eq!(detail_left_width(1000.0, None), 360.0);
+        assert_eq!(detail_left_width(2000.0, None), 460.0);
+        assert_eq!(detail_left_width(1000.0, Some(700.0)), 700.0);
+        // the diff keeps its minimum
+        assert_eq!(detail_left_width(800.0, Some(700.0)), 540.0);
+        // panes of a split screen where the two do not fit
+        for total in [0.0, 220.0, 300.0, 520.0] {
+            assert_eq!(detail_left_width(total, None), DETAIL_MIN);
+            assert_eq!(detail_left_width(total, Some(700.0)), DETAIL_MIN);
+        }
+    }
+
+    #[test]
+    fn the_detail_columns_can_be_resized() {
+        let mut s = Screen::new(1190.0);
+        for _ in 0..3 {
+            s.frame(vec![]);
+        }
+        let start = detail_left_width(1190.0, None);
+        assert_eq!(s.chosen(), None);
+        assert_eq!(s.drag(start + 2.0, start + 202.0), CursorIcon::ResizeHorizontal);
+        assert_eq!(s.chosen(), Some(start + 200.0));
+        // the splitter is now there, and it stops at the minimum of each side
+        assert_eq!(s.drag(start + 202.0, 5.0), CursorIcon::ResizeHorizontal);
+        assert_eq!(s.chosen(), Some(DETAIL_MIN));
+        s.drag(DETAIL_MIN + 2.0, 1185.0);
+        assert_eq!(s.chosen(), Some(1190.0 - DETAIL_MIN));
+        // a narrower window fits it without forgetting what the user chose
+        s.width = 600.0;
+        for _ in 0..3 {
+            s.frame(vec![]);
+        }
+        assert_eq!(s.chosen(), Some(1190.0 - DETAIL_MIN));
     }
 }

@@ -156,7 +156,7 @@ impl App {
         }
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let handle = OpHandle::new(Some(tx));
-        self.progress = Some(Progress { title: title.into(), lines: vec![], handle: handle.clone(), done: None, started: Instant::now() });
+        self.progress = Some(Progress { title: title.into(), lines: vec![], handle: handle.clone(), done: None, started: Instant::now(), details: false, notes: vec![] });
         self.busy = Some(title.to_string());
         let sender = self.sender();
         std::thread::spawn(move || {
@@ -179,7 +179,11 @@ impl App {
                 app.busy = None;
                 match r {
                     Ok(v) => {
-                        app.progress = None;
+                        // whoever opened the details is reading them: they close the dialog
+                        match &mut app.progress {
+                            Some(p) if p.details => p.done = Some(Ok(())),
+                            _ => app.progress = None,
+                        }
                         done(app, v);
                     }
                     Err(e) => {
@@ -232,8 +236,20 @@ impl App {
         true
     }
 
+    /// The operation finished, but the uncommitted changes that git had set aside clash with it.
+    pub fn autostash_clash(&mut self, what: &str) {
+        self.toast(
+            format!("{what} ha terminado, pero tus cambios sin confirmar chocan con el resultado. Resuélvelos en «Cambios»; por si acaso, también siguen en la lista de stashes."),
+            ToastKind::Warn,
+        );
+        self.set_view(View::Changes);
+    }
+
     pub fn handle_conflicts(&mut self, r: &OpResult, what: &str) -> bool {
-        if r.conflicts {
+        if r.autostash {
+            self.autostash_clash(what);
+            true
+        } else if r.conflicts {
             self.toast(format!("{what} ha generado conflictos. Resuélvelos en «Cambios» y confirma."), ToastKind::Warn);
             self.set_view(View::Changes);
             true
@@ -294,9 +310,10 @@ impl App {
         t.diff_token += 1;
         let token = t.diff_token;
         let path = t.path.clone();
-        let base = d.base.clone();
-        let hash = d.hash.clone();
-        let merge = d.parents.len() > 1;
+        // the untracked files of a stash are in another commit
+        let (base, hash) = d.file_range(fi);
+        let (base, hash) = (base.to_string(), hash.to_string());
+        let merge = d.parents.len() > 1 && hash == d.hash;
         let k = format!("{}|{}|{}", key, hash, f.path);
         let key = key.to_string();
         self.bus.spawn(
@@ -892,17 +909,28 @@ impl App {
         let key = t.key.clone();
         let msg = t.message.clone();
         let flags = CommitFlags { amend: t.amend, sign: t.sign };
+        let amend_at = t.amend_at.clone().filter(|_| t.amend);
         let push_after = t.push_after;
         self.op(
             if flags.amend { "Modificar commit" } else { "Commit" },
-            move || git::commit(&p, &msg, flags),
-            move |app, _hash| {
-                app.ok(if flags.amend { "Commit modificado" } else { "Commit creado" });
+            move || {
+                if let Some((branch, Some(commit))) = &amend_at {
+                    git::require_head(&p, branch.as_deref(), commit)?;
+                }
+                commit_and_check(&p, &msg, flags)
+            },
+            move |app, clash| {
+                if clash {
+                    app.autostash_clash("La fusión");
+                } else {
+                    app.ok(if flags.amend { "Commit modificado" } else { "Commit creado" });
+                }
                 if let Some(t) = app.tab_by_key(&key) {
                     t.message.clear();
-                    t.amend = false;
+                    t.stop_amending();
                     t.merge_prefilled = true;
                 }
+                app.persist();
                 if push_after {
                     app.quick_push(&key);
                 }
@@ -944,8 +972,12 @@ impl App {
 
     pub fn toggle_amend(&mut self) {
         let Some(t) = self.tab_mut() else { return };
-        t.amend = !t.amend;
-        if t.amend && t.message.trim().is_empty() {
+        if t.amend {
+            return t.stop_amending();
+        }
+        t.amend = true;
+        t.amend_at = t.status.as_ref().map(|s| (s.branch.clone(), s.oid.clone()));
+        if t.message.trim().is_empty() {
             let p = t.path.clone();
             let key = t.key.clone();
             self.bus.spawn(
@@ -959,9 +991,6 @@ impl App {
                     }
                 },
             );
-        } else if !t.amend && t.amend_prefill.as_ref() == Some(&t.message) {
-            t.message.clear();
-            t.amend_prefill = None;
         }
     }
 
@@ -980,11 +1009,16 @@ impl App {
         let key = t.key.clone();
         if kind == RepoState::Merge && !t.message.trim().is_empty() {
             let msg = t.message.clone();
-            self.op("Confirmar fusión", move || git::commit(&p, &msg, CommitFlags::default()), move |app, _| {
-                app.ok("Fusión completada");
+            self.op("Confirmar fusión", move || commit_and_check(&p, &msg, CommitFlags::default()), move |app, clash| {
+                if clash {
+                    app.autostash_clash("La fusión");
+                } else {
+                    app.ok("Fusión completada");
+                }
                 if let Some(t) = app.tab_by_key(&key) {
                     t.message.clear();
                 }
+                app.persist();
             });
             return;
         }
@@ -1113,22 +1147,53 @@ impl App {
     }
 
     pub fn cherry_pick(&mut self, hash: String, subject: String, is_merge: bool) {
-        let label = self.tab().map(|t| t.branch_label()).unwrap_or_default();
-        let short = hash[..8.min(hash.len())].to_string();
+        let onto = self.tab().map(|t| t.branch_label()).unwrap_or_default();
         if self.blocked_by_operation() {
             return;
         }
-        self.confirm("Cherry-pick", &format!("Aplicar «{subject}» ({short}) sobre {label}."), None, "Cherry-pick", false, move |app| {
-            app.with_pending("Cherry-pick", None, move |app, pending| {
-                let Some(p) = app.path() else { return };
-                let h = hash.clone();
-                app.op("Cherry-pick", move || stash_first(&p, pending, "cherry-pick").and_then(|_| git::cherry_pick(&p, &h, is_merge)), move |app, r| {
-                    if !app.handle_conflicts(&r, "El cherry-pick") {
-                        app.ok(stashed_note("Cherry-pick completado", pending));
-                    }
-                });
+        self.dialogs.push(Dialog::CherryPick { hash, subject, onto, is_merge, no_commit: false });
+    }
+
+    pub fn do_cherry_pick(&mut self, hash: String, is_merge: bool, no_commit: bool) {
+        if no_commit {
+            return self.cherry_pick_no_commit(hash, is_merge);
+        }
+        self.with_pending("Cherry-pick", None, move |app, pending| {
+            let Some(p) = app.path() else { return };
+            app.op("Cherry-pick", move || stash_first(&p, pending, "cherry-pick").and_then(|_| git::cherry_pick(&p, &hash, is_merge)), move |app, r| {
+                if !app.handle_conflicts(&r, "El cherry-pick") {
+                    app.ok(stashed_note("Cherry-pick completado", pending));
+                }
             });
         });
+    }
+
+    /// Leaves the changes staged and the original message in the commit box. The uncommitted
+    /// changes stay where they are, so several picks can be gathered in one commit.
+    fn cherry_pick_no_commit(&mut self, hash: String, is_merge: bool) {
+        let Some(t) = self.tab() else { return };
+        let (p, key) = (t.path.clone(), t.key.clone());
+        self.op(
+            "Cherry-pick",
+            move || {
+                let (r, saved) = git::cherry_pick_no_commit(&p, &hash, is_merge)?;
+                Ok((r, saved, git::commit_message(&p, &hash).unwrap_or_default()))
+            },
+            move |app, (r, saved, msg)| {
+                if let Some(t) = app.tab_by_key(&key) {
+                    if t.message.trim().is_empty() {
+                        t.message = msg;
+                    }
+                }
+                app.set_view(View::Changes);
+                if r.conflicts {
+                    let copy = if saved { " Lo que tenías sin confirmar está también en la lista de stashes." } else { "" };
+                    app.toast(format!("El cherry-pick ha generado conflictos. Resuélvelos en «Cambios» y confirma, o usa «Descartar» para dejarlo.{copy}"), ToastKind::Warn);
+                } else {
+                    app.ok("Cambios aplicados sin hacer commit");
+                }
+            },
+        );
     }
 
     pub fn revert_commit(&mut self, hash: String, subject: String, is_merge: bool) {
@@ -1301,6 +1366,13 @@ pub fn stash_first(repo: &Path, pending: Option<PendingChanges>, what: &str) -> 
     Ok(())
 }
 
+/// Commits. The commit that ends a merge also brings back the changes git had set aside: returns
+/// whether they clashed with the result.
+fn commit_and_check(repo: &Path, message: &str, flags: CommitFlags) -> anyhow::Result<bool> {
+    git::commit(repo, message, flags)?;
+    Ok(!git::unmerged_paths(repo).is_empty())
+}
+
 pub fn stashed_note(ok: &str, pending: Option<PendingChanges>) -> String {
     if pending.is_some() { format!("{ok}; tus cambios quedan en un stash") } else { ok.to_string() }
 }
@@ -1311,6 +1383,10 @@ pub fn friendly_error(msg: &str) -> String {
         format!("{msg}\n\nParece un problema de credenciales: inicia sesión desde «Cuentas» (arriba a la derecha).")
     } else if l.contains(".lock': file exists") {
         format!("{msg}\n\nOtro proceso de Git está trabajando en este repositorio, o uno anterior se cerró sin terminar y dejó su archivo de bloqueo.")
+    } else if l.contains("local changes to the following files would be overwritten") {
+        format!("{msg}\n\nTienes cambios sin confirmar en esos archivos y no se ha tocado nada: confírmalos o guárdalos en un stash y vuelve a intentarlo.")
+    } else if l.contains("invalid reference") || l.contains("not a valid object name") {
+        format!("{msg}\n\nEse commit o esa rama no existe en este repositorio. Si es reciente, prueba a hacer fetch.")
     } else if l.contains("force-if-includes") || l.contains("stale info") || l.contains("remote ref updated since checkout") {
         format!("{msg}\n\nEl remoto tiene commits que no has integrado (quizá llegaron con un fetch automático). Haz pull o revísalos antes de forzar el push.")
     } else if l.contains("permission denied (publickey)") || l.contains("host key verification failed") {

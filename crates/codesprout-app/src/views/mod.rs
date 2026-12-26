@@ -30,6 +30,7 @@ pub fn central(app: &mut App, ctx: &egui::Context) {
         return split_central(app, ctx);
     }
     let mut defer: Defer = vec![];
+    app.pane_focused = true;
     egui::CentralPanel::default().frame(egui::Frame::new().fill(c.surface)).show(ctx, |ui| {
         pane_body(ui, app, idx, &mut defer);
     });
@@ -68,6 +69,16 @@ const MIN_PANE: f32 = 220.0;
 /// is the active repository, the one the toolbar and the sidebar work on. While a pane is drawn
 /// (and its deferred actions run) it is made the active one, so everything it does lands on its
 /// own repository.
+/// Where the mouse has just been pressed, unless it was on something drawn over the panes. A
+/// dialog's button can be on top of another pane, and must not give it the focus: the dialog would
+/// then act on that repository.
+fn pressed_on_panes(ui: &egui::Ui) -> Option<egui::Pos2> {
+    let pos = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None })?;
+    let ctx = ui.ctx();
+    let covered = ctx.memory(|m| m.top_modal_layer().is_some()) || ctx.layer_id_at(pos).is_some_and(|l| l != ui.layer_id());
+    (!covered).then_some(pos)
+}
+
 fn split_central(app: &mut App, ctx: &egui::Context) {
     let c = theme::p();
     egui::CentralPanel::default().frame(egui::Frame::new().fill(c.bg).inner_margin(egui::Margin::same(5))).show(ctx, |ui| {
@@ -118,8 +129,7 @@ fn split_central(app: &mut App, ctx: &egui::Context) {
             }
         }
         // a click inside a pane gives it the focus (on press, so what is clicked acts on that repository)
-        let pressed = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None });
-        if let Some(p) = pressed {
+        if let Some(p) = pressed_on_panes(ui).filter(|_| app.dialogs.is_empty()) {
             let hit = rects.iter().position(|r| r.contains(p)).and_then(|i| app.tabs.iter().position(|t| t.key == keys[i]));
             if let Some(idx) = hit.filter(|&i| app.active != Some(i)) {
                 app.activate(Some(idx));
@@ -134,6 +144,7 @@ fn split_central(app: &mut App, ctx: &egui::Context) {
             let rect = rects[i];
             app.active = Some(idx);
             app.focus_search = search && focused;
+            app.pane_focused = focused;
             let mut defer: Defer = vec![];
             let mut unsplit = false;
             ui.painter().rect_filled(rect, 6.0, c.surface);
@@ -204,4 +215,48 @@ pub fn view_header(ui: &mut egui::Ui, title: &str, sub: &str, right: impl FnOnce
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pressed_on_panes;
+    use eframe::egui;
+
+    /// Draws a few frames with a press at `at` and returns whether the panes took it.
+    fn press(at: egui::Pos2, over: impl Fn(&egui::Context)) -> bool {
+        let ctx = egui::Context::default();
+        let mut taken = false;
+        for frame in 0..4 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0))),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(at));
+            if frame == 3 {
+                input.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| taken |= pressed_on_panes(ui).is_some());
+                over(ctx);
+            });
+        }
+        taken
+    }
+
+    #[test]
+    fn a_click_on_a_dialog_or_menu_does_not_change_the_pane() {
+        let (centre, corner) = (egui::pos2(500.0, 300.0), egui::pos2(20.0, 20.0));
+        let dialog = |ctx: &egui::Context| {
+            egui::Modal::new(egui::Id::new("dialog")).show(ctx, |ui| ui.allocate_space(egui::vec2(400.0, 200.0)));
+        };
+        let menu = |ctx: &egui::Context| {
+            egui::Area::new(egui::Id::new("menu")).fixed_pos(egui::pos2(400.0, 200.0)).show(ctx, |ui| ui.allocate_space(egui::vec2(200.0, 200.0)));
+        };
+        assert!(press(centre, |_| {}));
+        assert!(!press(centre, dialog));
+        // the dialog takes the whole window, not only its own space
+        assert!(!press(corner, dialog));
+        assert!(!press(centre, menu));
+        assert!(press(corner, menu));
+    }
 }

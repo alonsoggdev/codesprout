@@ -153,7 +153,7 @@ pub fn start(repo: &Path, kind: FlowKind, name: &str, pending: PendingChanges) -
     if r.conflicts {
         return Ok(r);
     }
-    Ok(OpResult { conflicts: false, output: branch })
+    Ok(OpResult { output: branch, ..Default::default() })
 }
 
 /// Branches of a kind in progress (`feature/…`), without the prefix.
@@ -172,19 +172,21 @@ pub struct FinishOptions {
 }
 
 fn merge_step(repo: &Path, target: &str, branch: &str, log: &mut Vec<String>) -> Result<Option<OpResult>> {
-    if is_ancestor(repo, branch, target) {
+    let source = format!("refs/heads/{branch}");
+    if is_ancestor(repo, &source, &format!("refs/heads/{target}")) {
         log.push(format!("{branch} ya estaba fusionada en {target}"));
         return Ok(None);
     }
     repo::checkout(repo, target)?;
     let msg = format!("Merge branch '{branch}' into {target}");
-    let r = repo::conflict_aware(repo, &["merge", "--no-ff", "-m", &msg, branch], &Opts::default())?;
+    let r = repo::conflict_aware(repo, &["merge", "--no-ff", "-m", &msg, &source], &Opts::default())?;
     if r.conflicts {
         return Ok(Some(OpResult {
             conflicts: true,
             output: format!(
                 "Conflictos al fusionar {branch} en {target}. Resuélvelos, confirma la fusión y vuelve a pulsar «Finalizar»."
             ),
+            ..Default::default()
         }));
     }
     log.push(format!("Fusionada {branch} en {target}"));
@@ -238,5 +240,5 @@ pub fn finish(repo: &Path, kind: FlowKind, name: &str, o: &FinishOptions) -> Res
         repo::delete_branch(repo, &branch, false)?;
         log.push(format!("Rama {branch} eliminada"));
     }
-    Ok(OpResult { conflicts: false, output: log.join("\n") })
+    Ok(OpResult { output: log.join("\n"), ..Default::default() })
 }

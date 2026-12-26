@@ -310,6 +310,8 @@ pub struct RepoTab {
     pub changes_diff: Option<DiffModel>,
     pub message: String,
     pub amend: bool,
+    /// The branch and commit that «Modificar último» was ticked for.
+    pub amend_at: Option<(Option<String>, Option<String>)>,
     pub amend_prefill: Option<String>,
     pub merge_prefill: Option<String>,
     pub merge_prefilled: bool,
@@ -370,6 +372,7 @@ impl RepoTab {
             changes_diff: None,
             message: String::new(),
             amend: false,
+            amend_at: None,
             amend_prefill: None,
             merge_prefill: None,
             merge_prefilled: false,
@@ -394,6 +397,21 @@ impl RepoTab {
             submodules_confirmed: false,
             lfs_checked: false,
         }
+    }
+
+    /// Unticks «Modificar último». The message goes too, unless it was edited.
+    pub fn stop_amending(&mut self) {
+        self.amend = false;
+        self.amend_at = None;
+        if self.amend_prefill.take().is_some_and(|m| m == self.message) {
+            self.message.clear();
+        }
+    }
+
+    /// The commit message to keep for the next time: what was typed, not what the app filled in.
+    pub fn draft(&self) -> Option<&str> {
+        let filled = [&self.amend_prefill, &self.merge_prefill].into_iter().flatten().any(|m| *m == self.message);
+        (!filled && !self.message.trim().is_empty()).then_some(self.message.as_str())
     }
 
     pub fn name(&self) -> String {

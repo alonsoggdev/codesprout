@@ -89,6 +89,13 @@ pub struct LocalBranch {
     pub gone: bool,
 }
 
+impl LocalBranch {
+    /// Its upstream branch if it is on `remote`, even if it no longer exists there (`gone`).
+    pub fn tracked_on(&self, remote: &str) -> Option<&str> {
+        self.upstream_branch.as_deref().filter(|_| self.upstream_remote.as_deref() == Some(remote))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RemoteBranch {
     pub remote: String,
@@ -177,6 +184,17 @@ impl Signature {
     }
 }
 
+/// The files of a stash that git was not tracking. They are saved in a commit of their own, the
+/// third parent of the stash.
+#[derive(Clone, Debug, Default)]
+pub struct StashedUntracked {
+    pub commit: String,
+    /// The empty tree: all of them are new.
+    pub base: String,
+    /// Position of the first one in [`CommitDetails::files`]; they are the last ones.
+    pub first: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CommitDetails {
     pub hash: String,
@@ -191,7 +209,19 @@ pub struct CommitDetails {
     /// Diff base: first parent, or the empty tree for root commits.
     pub base: String,
     pub files: Vec<FileChange>,
+    /// Only for stashes saved with untracked files.
+    pub untracked: Option<StashedUntracked>,
     pub signature: Option<Signature>,
+}
+
+impl CommitDetails {
+    /// The two revisions to compare to see the changes of file `i`.
+    pub fn file_range(&self, i: usize) -> (&str, &str) {
+        match &self.untracked {
+            Some(u) if i >= u.first => (&u.base, &u.commit),
+            _ => (&self.base, &self.hash),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -228,6 +258,9 @@ pub struct RemoteInfo {
 #[derive(Clone, Debug, Default)]
 pub struct OpResult {
     pub conflicts: bool,
+    /// The operation did finish: the conflicts are with the uncommitted changes that git had set
+    /// aside (`--autostash`), which are also still in the stash list.
+    pub autostash: bool,
     pub output: String,
 }
 
@@ -251,7 +284,7 @@ impl ResetMode {
 #[derive(Clone, Debug, Default)]
 pub struct DiffOptions {
     pub ignore_whitespace: bool,
-    /// Lines of context; `None` uses git's default (3).
+    /// Lines of context; `None` is 3, whatever `diff.context` says.
     pub context: Option<u32>,
 }
 
@@ -261,9 +294,7 @@ impl DiffOptions {
         if self.ignore_whitespace {
             v.push("-w".to_string());
         }
-        if let Some(c) = self.context {
-            v.push(format!("-U{c}"));
-        }
+        v.push(format!("-U{}", self.context.unwrap_or(3)));
         v
     }
 }

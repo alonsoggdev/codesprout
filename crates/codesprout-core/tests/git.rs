@@ -209,6 +209,102 @@ fn partial_staging_hunks_and_lines_lf_and_crlf() {
     }
 }
 
+/// Stages (or discards, or unstages) only the lines of `f.txt` that `pick` accepts.
+fn apply_lines(repo: &Path, staged: bool, cached: bool, reverse: bool, pick: impl Fn(&str) -> bool) {
+    let f = FileChange::new("f.txt", "M", None);
+    let diff = parse_diff(&g::working_diff(repo, &f, staged, &DiffOptions::default()).unwrap().text);
+    let (hunk, sel) = diff[0]
+        .hunks
+        .iter()
+        .map(|h| (h, h.lines.iter().enumerate().filter(|(_, l)| pick(l)).map(|(i, _)| i).collect::<HashSet<usize>>()))
+        .find(|(_, s)| !s.is_empty())
+        .unwrap();
+    g::apply_patch(repo, &build_patch(&diff[0], hunk, Some(&sel), reverse).unwrap(), cached, reverse).unwrap();
+}
+
+#[test]
+fn partial_changes_at_the_end_of_a_file_without_final_newline() {
+    let tmp = tmpdir();
+    let repo = new_repo(tmp.path(), "eof");
+    let index = || sh(&repo, &["show", ":f.txt"]);
+    write(&repo, "f.txt", "a\nb");
+    commit_all(&repo, "base");
+    write(&repo, "f.txt", "a\nb\nc");
+
+    // the line that was the last one gets its newline when only the new one is staged
+    apply_lines(&repo, false, true, false, |l| l == "+c");
+    assert_eq!(index(), "a\nb\nc");
+    // and back: unstaging it leaves "b" as it is now, with its newline
+    apply_lines(&repo, true, true, true, |l| l == "+c");
+    assert_eq!(index(), "a\nb\n");
+    g::unstage_all(&repo).unwrap();
+
+    // discarding only the deletion brings the old line back on a line of its own
+    apply_lines(&repo, false, false, true, |l| l == "-b");
+    assert_eq!(read(&repo, "f.txt"), "a\nb\nb\nc");
+
+    // now the new version is the one without it: a line added next to the last one stays apart
+    write(&repo, "f.txt", "a\nb\n");
+    commit_all(&repo, "con salto");
+    write(&repo, "f.txt", "a\nx\nb");
+    apply_lines(&repo, false, true, false, |l| l == "+x");
+    assert_eq!(index(), "a\nb\nx\n");
+}
+
+#[test]
+fn a_hunk_goes_where_it_belongs_when_the_file_repeats_itself() {
+    let tmp = tmpdir();
+    let repo = new_repo(tmp.path(), "repeated");
+    let block = ["ini", "uno", "dos", "tres", "fin"];
+    let base: Vec<&str> = block.iter().copied().cycle().take(40).collect();
+    let text = |v: &[&str]| v.join("\n") + "\n";
+    write(&repo, "f.txt", text(&base));
+    commit_all(&repo, "base");
+    // a first hunk as long as the block, so the second one matches five lines below too
+    let mut changed = base.clone();
+    changed.insert(22, "NUEVA");
+    let only_second = text(&changed);
+    changed.splice(0..0, ["n1", "n2", "n3", "n4", "n5"]);
+    let both = text(&changed);
+    write(&repo, "f.txt", &both);
+
+    apply_lines(&repo, false, true, false, |l| l == "+NUEVA");
+    assert_eq!(sh(&repo, &["show", ":f.txt"]), only_second);
+    // unstaging and discarding it, with the other hunk in place
+    g::stage_all(&repo).unwrap();
+    apply_lines(&repo, true, true, true, |l| l == "+NUEVA");
+    let mut only_first = base.clone();
+    only_first.splice(0..0, ["n1", "n2", "n3", "n4", "n5"]);
+    assert_eq!(sh(&repo, &["show", ":f.txt"]), text(&only_first));
+    g::unstage_all(&repo).unwrap();
+    apply_lines(&repo, false, false, true, |l| l == "+NUEVA");
+    assert_eq!(read(&repo, "f.txt"), text(&only_first));
+}
+
+#[test]
+fn partial_changes_need_context_and_utf8() {
+    let tmp = tmpdir();
+    let repo = new_repo(tmp.path(), "context");
+    let f = FileChange::new("f.txt", "M", None);
+    write(&repo, "f.txt", "l1\nl2\nl3\nl4\nl5\n");
+    commit_all(&repo, "base");
+    write(&repo, "f.txt", "l1\nl2\nl3\nNUEVA\nl4\nl5\n");
+    // neither the app's setting nor the user's configuration can leave the diff without context
+    sh(&repo, &["config", "diff.context", "0"]);
+    for context in [Some(0), Some(1), None] {
+        let o = DiffOptions { context, ..Default::default() };
+        let diff = parse_diff(&g::working_diff(&repo, &f, false, &o).unwrap().text);
+        g::apply_patch(&repo, &build_patch(&diff[0], &diff[0].hunks[0], None, false).unwrap(), true, false).unwrap();
+        assert_eq!(sh(&repo, &["show", ":f.txt"]), "l1\nl2\nl3\nNUEVA\nl4\nl5\n", "contexto {context:?}");
+        g::unstage_all(&repo).unwrap();
+    }
+
+    write(&repo, "f.txt", b"l1\nl2\nacci\xf3n\nl4\nl5\n");
+    let res = g::working_diff(&repo, &f, false, &DiffOptions::default()).unwrap();
+    assert!(res.lossy);
+    assert!(!can_partial(&parse_diff(&res.text)[0]));
+}
+
 #[test]
 fn renames_show_in_status_and_diff() {
     let tmp = tmpdir();
@@ -314,6 +410,79 @@ fn stash_cherry_pick_revert_reset() {
     assert!(!repo.join("p.txt").exists());
     g::reset(&repo, &base, ResetMode::Hard).unwrap();
     assert_eq!(g::refs(&repo).unwrap().head, Some(base));
+}
+
+#[test]
+fn cherry_pick_without_commit() {
+    let tmp = tmpdir();
+    let repo = new_repo(tmp.path(), "pick");
+    write(&repo, "a.txt", "1\n2\n3\n4\n5\n6\n7\n");
+    commit_all(&repo, "base");
+    let main = g::refs(&repo).unwrap().current_branch.unwrap();
+    g::create_branch(&repo, "other", None, true).unwrap();
+    write(&repo, "a.txt", "uno\n2\n3\n4\n5\n6\n7\n");
+    let first = commit_all(&repo, "first\n\nbody");
+    write(&repo, "a.txt", "uno\n2\n3\n4\n5\n6\nsiete\n");
+    let second = commit_all(&repo, "second");
+    g::checkout(&repo, &main).unwrap();
+    let head = g::refs(&repo).unwrap().head;
+
+    // two in a row pile up in the index, over the same file
+    assert!(!g::cherry_pick_no_commit(&repo, &first, false).unwrap().0.conflicts);
+    assert!(!g::cherry_pick_no_commit(&repo, &second, false).unwrap().0.conflicts);
+    assert_eq!(read(&repo, "a.txt"), "uno\n2\n3\n4\n5\n6\nsiete\n");
+    let st = g::status(&repo).unwrap();
+    assert_eq!((st.staged.len(), st.unstaged.len(), st.state), (1, 0, None));
+    assert_eq!(g::refs(&repo).unwrap().head, head);
+    assert_eq!(g::commit_message(&repo, &first).unwrap(), "first\n\nbody");
+    g::commit(&repo, "both", CommitFlags::default()).unwrap();
+    assert!(g::status(&repo).unwrap().staged.is_empty());
+
+    // unstaged changes in a file it needs: git refuses and leaves them alone
+    g::reset(&repo, head.as_deref().unwrap(), ResetMode::Hard).unwrap();
+    write(&repo, "a.txt", "mine\n");
+    assert!(g::cherry_pick_no_commit(&repo, &first, false).is_err());
+    assert_eq!(read(&repo, "a.txt"), "mine\n");
+
+    // staged ones that clash: conflicts, but no operation in progress; another pick must wait
+    g::stage(&repo, &["a.txt".to_string()]).unwrap();
+    assert!(g::refs(&repo).unwrap().stashes.is_empty());
+    let (r, saved) = g::cherry_pick_no_commit(&repo, &first, false).unwrap();
+    assert!(r.conflicts && saved);
+    let st = g::status(&repo).unwrap();
+    assert_eq!((st.conflicted.len(), st.state), (1, None));
+    assert!(g::cherry_pick_no_commit(&repo, &second, false).is_err());
+    g::resolve_conflict(&repo, "a.txt", true).unwrap();
+    assert_eq!(read(&repo, "a.txt"), "mine\n");
+    g::commit(&repo, "resolved", CommitFlags::default()).unwrap();
+
+    // discarding the conflicts loses nothing: what was there before is in the stash list
+    g::reset(&repo, head.as_deref().unwrap(), ResetMode::Hard).unwrap();
+    g::discard_all(&repo, false).unwrap();
+    assert_eq!(g::refs(&repo).unwrap().stashes.len(), 1);
+    g::stash_apply(&repo, "stash@{0}", true).unwrap();
+    assert_eq!(read(&repo, "a.txt"), "mine\n");
+}
+
+#[test]
+fn push_tracking_on_and_off() {
+    let tmp = tmpdir();
+    let bare = tmp.path().join("origin.git");
+    sh(tmp.path(), &["init", "--bare", "-b", "main", bare.to_str().unwrap()]);
+    let repo = new_repo(tmp.path(), "local");
+    write(&repo, "f.txt", "a\n");
+    commit_all(&repo, "a1");
+    g::add_remote(&repo, "origin", bare.to_str().unwrap()).unwrap();
+    g::create_branch(&repo, "feature/x", None, true).unwrap();
+    let local = || g::refs(&repo).unwrap().local.into_iter().find(|b| b.name == "feature/x").unwrap();
+    assert_eq!(local().tracked_on("origin"), None);
+    let args = PushArgs { remote: "origin".into(), branch: "feature/x".into(), remote_branch: Some("feature/y".into()), set_upstream: true, ..Default::default() };
+    g::push(&repo, &args, None).unwrap();
+    assert_eq!(local().tracked_on("origin"), Some("feature/y"));
+    assert_eq!(local().tracked_on("backup"), None);
+    g::unset_upstream(&repo, "feature/x").unwrap();
+    assert_eq!(local().tracked_on("origin"), None);
+    assert!(g::refs(&repo).unwrap().remote.iter().any(|r| r.remote == "origin" && r.branch == "feature/y"));
 }
 
 #[test]
@@ -998,6 +1167,315 @@ fn discarding_and_hard_reset_keep_a_copy() {
     // nothing to save, no copy
     assert!(!g::discard_all(&repo, false).unwrap());
     assert_eq!(g::refs(&repo).unwrap().stashes.len(), 1);
+}
+
+/// A repository stopped in a merge: `a.txt` in conflict, `del.txt` deleted by the other branch and
+/// changed here, and `new.txt` added by both.
+fn conflicted_repo(root: &Path, name: &str) -> PathBuf {
+    let repo = new_repo(root, name);
+    write(&repo, "a.txt", "1\n");
+    write(&repo, "b.txt", "1\n");
+    write(&repo, "c.txt", "1\n");
+    write(&repo, "del.txt", "1\n");
+    commit_all(&repo, "base");
+    g::create_branch(&repo, "otra", None, true).unwrap();
+    write(&repo, "a.txt", "suya\n");
+    write(&repo, "new.txt", "suya\n");
+    fs::remove_file(repo.join("del.txt")).unwrap();
+    commit_all(&repo, "otra");
+    g::checkout(&repo, "main").unwrap();
+    write(&repo, "a.txt", "mía\n");
+    write(&repo, "new.txt", "mía\n");
+    write(&repo, "del.txt", "mía\n");
+    commit_all(&repo, "mía");
+    let r = g::merge(&repo, "otra", false).unwrap();
+    assert!(r.conflicts && !r.autostash);
+    repo
+}
+
+#[test]
+fn discarding_during_a_conflict_keeps_a_copy_too() {
+    let tmp = tmpdir();
+    let repo = conflicted_repo(tmp.path(), "conflict-backup");
+    write(&repo, "a.txt", "resuelta a medias\n");
+    write(&repo, "b.txt", "trabajo\n");
+    write(&repo, "c.txt", "preparado\n");
+    g::stage(&repo, &s(&["c.txt"])).unwrap();
+    let before = sh(&repo, &["status", "--porcelain"]);
+
+    assert!(g::discard(&repo, &s(&["b.txt"]), &[]).unwrap());
+    assert_eq!(read(&repo, "b.txt"), "1\n");
+    // only that file has changed: the merge and what was staged are as they were
+    assert_eq!(sh(&repo, &["status", "--porcelain"]), before.replace(" M b.txt\n", ""));
+    let saved = |rev: &str, path: &str| sh(&repo, &["show", &format!("{rev}:{path}")]);
+    assert_eq!(saved("stash@{0}", "b.txt"), "trabajo\n");
+    assert_eq!(saved("stash@{0}", "a.txt"), "resuelta a medias\n");
+    assert_eq!(saved("stash@{0}", "del.txt"), "mía\n");
+    assert!(saved("stash@{0}", "new.txt").contains("<<<<<<<"));
+    assert_eq!(saved("stash@{0}^2", "c.txt"), "preparado\n");
+    assert_eq!(saved("stash@{0}^2", "a.txt"), "mía\n");
+
+    // a hard reset gives everything back from the copy
+    assert!(g::reset(&repo, "HEAD", ResetMode::Hard).unwrap());
+    assert_eq!(g::status(&repo).unwrap().change_count(), 0);
+    assert!(!g::stash_apply(&repo, "stash@{1}", false).unwrap().conflicts);
+    assert_eq!(read(&repo, "b.txt"), "trabajo\n");
+    assert_eq!(read(&repo, "a.txt"), "resuelta a medias\n");
+    assert_eq!(read(&repo, "c.txt"), "preparado\n");
+}
+
+#[test]
+fn a_stash_shows_its_untracked_files() {
+    let tmp = tmpdir();
+    let repo = new_repo(tmp.path(), "stash-new");
+    write(&repo, "f.txt", "1\n");
+    commit_all(&repo, "base");
+    write(&repo, "nuevo.txt", "hola\n");
+    g::stash_save(&repo, "solo nuevos", true, false).unwrap();
+    let details = || g::commit_details(&repo, &g::refs(&repo).unwrap().stashes[0].hash).unwrap();
+    let d = details();
+    assert_eq!(paths(&d.files), ["nuevo.txt"]);
+    let (base, hash) = d.file_range(0);
+    let diff = g::commit_file_diff(&repo, base, hash, &d.files[0], &DiffOptions::default()).unwrap();
+    assert!(diff.text.contains("+hola"));
+
+    write(&repo, "f.txt", "2\n");
+    write(&repo, "otro.txt", "x\n");
+    g::stash_save(&repo, "mezcla", true, false).unwrap();
+    let d = details();
+    assert_eq!(paths(&d.files), ["f.txt", "otro.txt"]);
+    assert_eq!(d.file_range(0), (d.base.as_str(), d.hash.as_str()));
+    assert_ne!(d.file_range(1), d.file_range(0));
+    // a stash without untracked files, and a normal commit
+    write(&repo, "f.txt", "3\n");
+    g::stash_save(&repo, "sin nuevos", true, false).unwrap();
+    assert!(details().untracked.is_none());
+    assert!(g::commit_details(&repo, "HEAD").unwrap().untracked.is_none());
+}
+
+#[test]
+fn discarding_everything_spares_ignored_files_and_other_repositories() {
+    let tmp = tmpdir();
+    let repo = new_repo(tmp.path(), "discard-all");
+    write(&repo, ".gitignore", ".env\nbuild/\n");
+    commit_all(&repo, "base");
+    write(&repo, "suelto.txt", "x");
+    write(&repo, "limpia/a.txt", "x");
+    write(&repo, "limpia/sub/b.txt", "x");
+    write(&repo, "proyecto/código.txt", "x");
+    write(&repo, "proyecto/.env", "secreto");
+    write(&repo, "salida/build/x.o", "x");
+    write(&repo, "salida/y.txt", "x");
+    let nested = new_repo(&repo.join("grupo"), "anidado");
+    write(&nested, "f.txt", "x");
+    commit_all(&nested, "dentro");
+    write(&repo, "grupo/z.txt", "x");
+    new_repo(&repo, "vacío");
+    let mut found = g::untracked_to_discard(&repo).unwrap();
+    found.sort();
+    assert_eq!(found, ["grupo/z.txt", "limpia", "proyecto/código.txt", "salida/y.txt", "suelto.txt"]);
+}
+
+#[test]
+fn a_submodule_with_changes_is_not_emptied() {
+    let tmp = tmpdir();
+    let lib = new_repo(tmp.path(), "lib");
+    write(&lib, "l.txt", "1\n");
+    commit_all(&lib, "lib");
+    let repo = new_repo(tmp.path(), "super");
+    write(&repo, "a.txt", "1\n");
+    commit_all(&repo, "base");
+    sh(&repo, &["-c", "protocol.file.allow=always", "submodule", "add", "../lib", "libs/uno"]);
+    commit_all(&repo, "submódulo");
+    let sub = repo.join("libs/uno");
+
+    write(&sub, "nuevo.txt", "trabajo");
+    let e = extras::submodule_deinit(&repo, "libs/uno").unwrap_err().to_string();
+    assert!(e.contains("cambios sin confirmar"), "{e}");
+    assert_eq!(read(&sub, "nuevo.txt"), "trabajo");
+    fs::remove_file(sub.join("nuevo.txt")).unwrap();
+    write(&sub, "l.txt", "2\n");
+    assert!(extras::submodule_deinit(&repo, "libs/uno").is_err());
+    assert_eq!(read(&sub, "l.txt"), "2\n");
+    sh(&sub, &["checkout", "-q", "--", "l.txt"]);
+    extras::submodule_deinit(&repo, "libs/uno").unwrap();
+    assert!(!sub.join("l.txt").exists());
+}
+
+#[test]
+fn changes_that_clash_after_a_merge_or_rebase_are_reported() {
+    for rebase in [false, true] {
+        let tmp = tmpdir();
+        let repo = new_repo(tmp.path(), "autostash");
+        write(&repo, "f.txt", "1\n");
+        commit_all(&repo, "base");
+        g::create_branch(&repo, "otra", None, true).unwrap();
+        write(&repo, "f.txt", "2\n");
+        commit_all(&repo, "otra");
+        g::checkout(&repo, "main").unwrap();
+        write(&repo, "f.txt", "local\n");
+        let r = if rebase { g::rebase(&repo, "otra") } else { g::merge(&repo, "otra", false) }.unwrap();
+        assert!(r.conflicts && r.autostash, "rebase: {rebase}");
+        assert_eq!(g::operation_in_progress(&repo), None);
+        assert_eq!(paths(&g::status(&repo).unwrap().conflicted), ["f.txt"]);
+        assert_eq!(g::refs(&repo).unwrap().stashes.len(), 1);
+    }
+}
+
+#[test]
+fn a_merge_commit_that_brings_back_clashing_changes_leaves_them_in_conflict() {
+    let tmp = tmpdir();
+    let repo = new_repo(tmp.path(), "autostash-commit");
+    write(&repo, "a.txt", "1\n");
+    write(&repo, "b.txt", "1\n");
+    commit_all(&repo, "base");
+    g::create_branch(&repo, "otra", None, true).unwrap();
+    write(&repo, "a.txt", "suya\n");
+    write(&repo, "b.txt", "suya\n");
+    commit_all(&repo, "otra");
+    g::checkout(&repo, "main").unwrap();
+    write(&repo, "a.txt", "mía\n");
+    commit_all(&repo, "mía");
+    write(&repo, "b.txt", "local\n");
+    let r = g::merge(&repo, "otra", false).unwrap();
+    assert!(r.conflicts && !r.autostash);
+    g::resolve_conflict(&repo, "a.txt", true).unwrap();
+    g::commit(&repo, "fusión", CommitFlags::default()).unwrap();
+    // this is what the app looks at after committing
+    assert_eq!(g::unmerged_paths(&repo), ["b.txt"]);
+}
+
+#[test]
+fn amending_needs_the_commit_it_was_ticked_for() {
+    let tmp = tmpdir();
+    let repo = new_repo(tmp.path(), "amend");
+    write(&repo, "f.txt", "1\n");
+    let first = commit_all(&repo, "uno");
+    g::require_head(&repo, Some("main"), &first).unwrap();
+    // another branch, even at the same commit
+    g::create_branch(&repo, "otra", None, true).unwrap();
+    assert!(g::require_head(&repo, Some("main"), &first).is_err());
+    write(&repo, "f.txt", "2\n");
+    commit_all(&repo, "dos");
+    assert!(g::require_head(&repo, Some("otra"), &first).is_err());
+    g::checkout_detached(&repo, &first).unwrap();
+    g::require_head(&repo, None, &first).unwrap();
+}
+
+#[test]
+fn rewording_starts_from_the_whole_message() {
+    let tmp = tmpdir();
+    let repo = new_repo(tmp.path(), "reword");
+    write(&repo, "f.txt", "0\n");
+    let base = commit_all(&repo, "base");
+    for (i, m) in ["uno\n\nCuerpo\ncon dos líneas\n\nRefs: #1", "dos"].iter().enumerate() {
+        write(&repo, "f.txt", format!("{}\n", i + 1));
+        commit_all(&repo, m);
+    }
+    let plan = rebase::plan(&repo, Some(&base)).unwrap();
+    assert_eq!(plan.messages, ["uno\n\nCuerpo\ncon dos líneas\n\nRefs: #1", "dos"]);
+    let entries: Vec<TodoEntry> = plan
+        .commits
+        .iter()
+        .zip(&plan.messages)
+        .map(|(c, m)| TodoEntry { commit: c.clone(), action: if m == "dos" { TodoAction::Pick } else { TodoAction::Reword(m.replacen("uno", "UNO", 1)) } })
+        .collect();
+    rebase::run(&repo, Some(&base), &entries).unwrap();
+    assert_eq!(g::commit_message(&repo, "HEAD~1").unwrap(), "UNO\n\nCuerpo\ncon dos líneas\n\nRefs: #1");
+}
+
+/// On Windows a file open in another program cannot be replaced, and `git stash` stops halfway.
+#[cfg(windows)]
+#[test]
+fn a_file_in_use_does_not_lose_the_changes() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tmpdir();
+    if tmp.path().starts_with(r"\\wsl.localhost") {
+        return;
+    }
+    let repo = new_repo(tmp.path(), "locked");
+    for f in ["a.txt", "borrado.txt", "preparado.txt", "z.txt"] {
+        write(&repo, f, "1\n");
+    }
+    commit_all(&repo, "base");
+    g::create_branch(&repo, "otra", None, false).unwrap();
+    write(&repo, "a.txt", "trabajo a\n");
+    write(&repo, "preparado.txt", "trabajo p\n");
+    g::stage(&repo, &s(&["preparado.txt"])).unwrap();
+    write(&repo, "preparado.txt", "trabajo p2\n");
+    fs::remove_file(repo.join("borrado.txt")).unwrap();
+    write(&repo, "nuevo.txt", "nuevo\n");
+    write(&repo, "z.txt", "trabajo z\n");
+    let before = sh(&repo, &["status", "--porcelain"]);
+
+    const READ_ONLY_FOR_OTHERS: u32 = 1;
+    let open = fs::OpenOptions::new().read(true).share_mode(READ_ONLY_FOR_OTHERS).open(repo.join("z.txt")).unwrap();
+    let e = g::switch_with(&repo, g::PendingChanges::Carry, "otra", || g::checkout(&repo, "otra")).unwrap_err().to_string();
+    assert!(e.contains("siguen como estaban"), "{e}");
+    drop(open);
+    assert_eq!(sh(&repo, &["status", "--porcelain"]), before);
+    for (f, text) in [("a.txt", "trabajo a\n"), ("preparado.txt", "trabajo p2\n"), ("nuevo.txt", "nuevo\n"), ("z.txt", "trabajo z\n")] {
+        assert_eq!(read(&repo, f), text, "{f}");
+    }
+    assert_eq!(sh(&repo, &["show", ":preparado.txt"]), "trabajo p\n");
+    assert_eq!(sh(&repo, &["branch", "--show-current"]).trim(), "main");
+    assert!(g::refs(&repo).unwrap().stashes.is_empty());
+
+    // once it is closed, it works
+    g::switch_with(&repo, g::PendingChanges::Carry, "otra", || g::checkout(&repo, "otra")).unwrap();
+    assert_eq!(read(&repo, "a.txt"), "trabajo a\n");
+}
+
+/// Names a remote can have and that git would take as options or as something else.
+#[test]
+fn names_that_look_like_options_or_are_ambiguous() {
+    let tmp = tmpdir();
+    let origin = new_repo(tmp.path(), "origin");
+    write(&origin, "f.txt", "1\n");
+    let first = commit_all(&origin, "uno");
+    let (exec, upload) = ("--exec=touch${IFS}PWNED", "--upload-pack=touch${IFS}PWNED");
+    for b in [exec, upload] {
+        sh(&origin, &["update-ref", &format!("refs/heads/{b}"), &first]);
+    }
+    let repo = new_repo(tmp.path(), "local");
+    sh(&repo, &["remote", "add", "origin", "../origin"]);
+    g::fetch(&repo, Some("origin"), false, None).unwrap();
+    sh(&repo, &["reset", "-q", "--hard", &first]);
+    sh(&repo, &["update-ref", &format!("refs/heads/{exec}"), &first]);
+    g::create_branch(&repo, "trabajo", None, true).unwrap();
+    sh(&repo, &["branch", "-q", "--set-upstream-to=main"]);
+    write(&repo, "f.txt", "2\n");
+    commit_all(&repo, "dos");
+
+    assert_eq!(g::rev_arg(&repo, exec).unwrap(), format!("refs/heads/{exec}"));
+    assert!(g::rev_arg(&repo, "--no-existe").is_err());
+    g::rebase(&repo, exec).unwrap();
+    g::merge(&repo, exec, false).unwrap();
+    g::range_files(&repo, "HEAD", exec).unwrap();
+    g::pull(&repo, Some("origin"), Some(upload), false, None).unwrap();
+    assert!(g::checkout(&repo, exec).is_err());
+    assert!(!repo.join("PWNED").exists());
+    // the way out: rename or delete it
+    g::rename_branch(&repo, exec, "normal").unwrap();
+    g::delete_branch(&repo, "normal", true).unwrap();
+
+    // a branch and a tag with the same name: the branch, unless the tag is asked for
+    g::checkout(&repo, "main").unwrap();
+    for (name, file) in [("etiquetada", "tag.txt"), ("v1", "rama.txt")] {
+        g::create_branch(&repo, name, None, true).unwrap();
+        write(&repo, file, "x\n");
+        commit_all(&repo, file);
+        g::checkout(&repo, "main").unwrap();
+    }
+    g::create_tag(&repo, "v1", Some("etiquetada"), "", false).unwrap();
+    g::merge(&repo, "v1", true).unwrap();
+    assert!(repo.join("rama.txt").exists() && !repo.join("tag.txt").exists());
+    assert_eq!(g::last_commit_message(&repo).unwrap(), "Merge branch 'v1' into main");
+    g::merge(&repo, "refs/tags/v1", true).unwrap();
+    assert!(repo.join("tag.txt").exists());
+    // nothing changes for a normal name: git writes the message
+    assert_eq!(g::rev_arg(&repo, "etiquetada").unwrap(), "etiquetada");
+    assert_eq!(g::rev_arg(&repo, "HEAD~1").unwrap(), "HEAD~1");
 }
 
 #[test]

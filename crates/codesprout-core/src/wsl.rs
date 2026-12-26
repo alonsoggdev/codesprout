@@ -477,15 +477,11 @@ pub fn trash(repo: &Path, files: &[PathBuf]) -> Result<()> {
     let Some(loc) = locate(repo) else { bail!("No es un repositorio de WSL") };
     let s = session(&loc.distro)?;
     let Some(agent) = &s.agent else {
-        // without the agent there is no trash to send them to
-        for f in files {
-            if f.is_dir() {
-                std::fs::remove_dir_all(f)?;
-            } else {
-                std::fs::remove_file(f)?;
-            }
-        }
-        return Ok(());
+        // without the agent there is no trash to send them to, and deleting them is not what was asked
+        bail!(
+            "No se puede usar la papelera de {}, así que los archivos sin seguimiento no se han borrado. Bórralos a mano si no los necesitas.",
+            loc.distro
+        );
     };
     let paths = files.iter().filter_map(|f| to_linux(&s.distro, &s.info.mount, &f.to_string_lossy())).collect();
     let id = agent.id();

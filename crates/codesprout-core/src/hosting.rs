@@ -28,6 +28,21 @@ pub struct PullRequest {
     pub draft: bool,
 }
 
+fn is_bitbucket_cloud(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "bitbucket.org" || h.ends_with(".bitbucket.org")
+}
+
+/// Whether repositories and pull requests can be listed and created from the app. Without it they
+/// are opened in the browser.
+pub fn has_api(provider: Provider, host: &str) -> bool {
+    match provider {
+        Provider::AzureDevOps => false,
+        Provider::Bitbucket => is_bitbucket_cloud(host),
+        _ => true,
+    }
+}
+
 /// A repository on a hosting service, identified from a remote URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteRef {
@@ -109,6 +124,10 @@ struct Api {
 
 impl Api {
     fn new(provider: Provider, host: &str) -> Result<Api> {
+        // before reading the credential: the cloud's API must never see the one of another server
+        if provider == Provider::Bitbucket && !is_bitbucket_cloud(host) {
+            bail!("{host} es un Bitbucket propio y la app solo se integra con bitbucket.org. Usa «Abrir en el navegador».");
+        }
         let cred = credentials::stored(host)
             .ok_or_else(|| anyhow!("No has iniciado sesión en {host}. Usa «Cuentas» para iniciar sesión."))?;
         let base = match provider {
@@ -363,4 +382,20 @@ pub fn create_pull_request(
         _ => str_of(&v["links"]["html"]["href"]),
     };
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bitbucket_server_never_reaches_the_cloud() {
+        assert!(has_api(Provider::Bitbucket, "bitbucket.org"));
+        for host in ["bitbucket.empresa.com", "bitbucket.org.empresa.com", "mibitbucket.org"] {
+            assert!(!has_api(Provider::Bitbucket, host));
+            // it fails before looking for a credential, not because there is none
+            let e = Api::new(Provider::Bitbucket, host).err().unwrap().to_string();
+            assert!(e.contains("solo se integra con bitbucket.org"), "{e}");
+        }
+    }
 }
